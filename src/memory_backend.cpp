@@ -85,12 +85,67 @@ public:
             .jsonb = false,
             .fts5 = false,
             .explain_query_plan = false,
+            .incremental_blob_io = true,
         };
+    }
+
+    Error put_batch(std::span<const BatchPutItem> items, std::vector<RecordMeta>& out) override {
+        out.clear();
+        if (items.size() > opts_.limits.max_batch_size)
+            return Error::make(ErrorCode::InvalidArgument, "batch exceeds max_batch_size");
+        std::lock_guard lock(mutex_);
+        auto saved_records = records_;
+        auto saved_outbox = outbox_;
+        const std::uint64_t saved_seq = next_seq_;
+        out.reserve(items.size());
+        for (const auto& item : items) {
+            RecordMeta meta{};
+            if (auto e = put_record_locked(item.options, item.payload, meta)) {
+                records_ = std::move(saved_records);
+                outbox_ = std::move(saved_outbox);
+                next_seq_ = saved_seq;
+                out.clear();
+                return e;
+            }
+            out.push_back(std::move(meta));
+        }
+        return Error::ok();
     }
 
     Error put_record(const PutOptions& opts,
                      std::span<const std::uint8_t> payload,
                      RecordMeta& out) override {
+        std::lock_guard lock(mutex_);
+        return put_record_locked(opts, payload, out);
+    }
+
+    Error read_payload_slice(std::string_view account_id,
+                             std::string_view vault_id,
+                             std::string_view record_id,
+                             std::uint64_t offset,
+                             std::span<std::uint8_t> dst,
+                             std::size_t& bytes_read_out) override {
+        bytes_read_out = 0;
+        std::lock_guard lock(mutex_);
+        const RecordKey key{std::string(account_id), std::string(vault_id), std::string(record_id)};
+        auto it = records_.find(key);
+        if (it == records_.end())
+            return Error::make(ErrorCode::NotFound, "record not found");
+        if (it->second.meta.encoding != RecordEncoding::Plaintext)
+            return Error::make(ErrorCode::EncryptionRequired, "slice read requires plaintext record");
+        if (offset >= it->second.stored_payload.size())
+            return Error::ok();
+        const std::size_t avail = it->second.stored_payload.size() - static_cast<std::size_t>(offset);
+        const std::size_t n = std::min(avail, dst.size());
+        std::copy_n(it->second.stored_payload.data() + offset, n, dst.data());
+        bytes_read_out = n;
+        return Error::ok();
+    }
+
+private:
+    Error put_record_locked(const PutOptions& opts,
+                            std::span<const std::uint8_t> payload,
+                            RecordMeta& out) {
         if (auto e = validate_identifier(opts.account_id, "account_id", opts_.limits.max_id_bytes))
             return e;
         if (auto e = validate_identifier(opts.vault_id, "vault_id", opts_.limits.max_id_bytes))
@@ -120,7 +175,6 @@ public:
         if (opts.encrypt && (!codec_ || !codec_->is_encrypting()))
             return Error::make(ErrorCode::EncryptionRequired, "encrypt=true requires an encrypting PayloadCodec");
 
-        std::lock_guard lock(mutex_);
         const RecordKey key{opts.account_id, opts.vault_id, opts.record_id};
         auto it = records_.find(key);
         const std::uint64_t current_server_rev = (it == records_.end()) ? 0 : it->second.meta.server_revision;
@@ -212,6 +266,7 @@ public:
         return Error::ok();
     }
 
+public:
     Error delete_record(const DeleteOptions& opts, RecordMeta& out) override {
         if (auto e = validate_identifier(opts.account_id, "account_id", opts_.limits.max_id_bytes))
             return e;
@@ -361,7 +416,8 @@ public:
             if (a->meta.sort_key != b->meta.sort_key)
                 return opts.newest_first ? (a->meta.sort_key > b->meta.sort_key)
                                          : (a->meta.sort_key < b->meta.sort_key);
-            return a->meta.record_id < b->meta.record_id;
+            return opts.newest_first ? (a->meta.record_id > b->meta.record_id)
+                                     : (a->meta.record_id < b->meta.record_id);
         });
 
         const std::size_t start = std::min(opts.offset, matches.size());
@@ -546,7 +602,8 @@ public:
             .backend = "memory",
             .backend_version = "0.1.0",
             .json_mode = "text",
-            .schema_version = 1,
+            .payload_layout = "memory",
+            .schema_version = 2,
             .wal_enabled = false,
             .jsonb_supported = false,
             .fts5_supported = false,

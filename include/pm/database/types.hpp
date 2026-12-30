@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -17,6 +18,14 @@ enum class BackendKind : std::uint8_t {
 enum class JsonStorageMode : std::uint8_t {
     Text = 1,
     Jsonb = 2,
+};
+
+enum class PayloadLayout : std::uint8_t {
+    /// Store payload BLOB inline on the main `records` row.
+    Inline = 1,
+    /// Keep `records` compact (metadata + summary_json only) and store bulky
+    /// payloads in a separate `record_payloads` table to avoid B-tree bloat.
+    SplitTable = 2,
 };
 
 enum class RecordAction : std::uint8_t {
@@ -39,7 +48,7 @@ enum class FaultPoint : std::uint8_t {
 struct Limits {
     std::size_t max_payload_bytes = 16U * 1024U * 1024U; // 16 MiB default cap
     std::size_t max_summary_bytes = 64U * 1024U;         // 64 KiB extracted metadata cap
-    std::size_t max_batch_size = 512U;
+    std::size_t max_batch_size = 2048U;
     std::size_t max_id_bytes = 128U;
 };
 
@@ -48,11 +57,15 @@ struct OpenOptions {
     /// Empty or ":memory:" opens an in-memory SQLite database when backend == Sqlite.
     std::filesystem::path path;
     JsonStorageMode json_mode = JsonStorageMode::Text;
+    PayloadLayout payload_layout = PayloadLayout::SplitTable;
     bool wal = true;
     std::uint32_t busy_timeout_ms = 5000;
-    std::uint32_t page_size = 4096;
-    /// Negative values set SQLite cache_size in KiB (e.g. -16384 = 16 MiB).
-    std::int32_t cache_size_kib = -16384;
+    /// 16 KiB default cuts overflow pages 4x for multi-MiB JSON payloads.
+    std::uint32_t page_size = 16384;
+    /// Negative values set SQLite cache_size in KiB (e.g. -32768 = 32 MiB).
+    std::int32_t cache_size_kib = -32768;
+    /// SQLite mmap_size in bytes (0 disables mmap).
+    std::int64_t mmap_size_bytes = 64LL * 1024 * 1024;
     bool foreign_keys = true;
     /// Fail fast on invalid UTF-8 JSON when payload_is_json is true.
     bool strict_json = true;
@@ -68,6 +81,7 @@ struct BackendCapabilities {
     bool jsonb = false;
     bool fts5 = false;
     bool explain_query_plan = false;
+    bool incremental_blob_io = false;
 };
 
 /**
@@ -114,6 +128,11 @@ struct PutOptions {
     /// Opt-in encryption. Requires an encrypting PayloadCodec; fails closed otherwise.
     bool encrypt = false;
     std::int64_t now_ms = 0;
+};
+
+struct BatchPutItem {
+    PutOptions options;
+    std::span<const std::uint8_t> payload;
 };
 
 struct DeleteOptions {
@@ -201,6 +220,7 @@ struct HealthReport {
     std::string backend;
     std::string backend_version;
     std::string json_mode;
+    std::string payload_layout;
     std::uint32_t schema_version = 0;
     bool wal_enabled = false;
     bool jsonb_supported = false;
@@ -216,6 +236,7 @@ struct HealthReport {
 
 const char* backend_kind_name(BackendKind kind) noexcept;
 const char* json_storage_mode_name(JsonStorageMode mode) noexcept;
+const char* payload_layout_name(PayloadLayout layout) noexcept;
 const char* record_action_name(RecordAction action) noexcept;
 const char* record_encoding_name(RecordEncoding encoding) noexcept;
 

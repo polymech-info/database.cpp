@@ -32,10 +32,7 @@ if(PM_DATABASE_BACKEND_SQLITE)
       pm_sqlite_amalgamation
       URL https://www.sqlite.org/2026/sqlite-amalgamation-3510300.zip
       DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
-    FetchContent_GetProperties(pm_sqlite_amalgamation)
-    if(NOT pm_sqlite_amalgamation_POPULATED)
-      FetchContent_Populate(pm_sqlite_amalgamation)
-    endif()
+    FetchContent_MakeAvailable(pm_sqlite_amalgamation)
     set(_PM_SQLITE_SRC_DIR "${pm_sqlite_amalgamation_SOURCE_DIR}")
   endif()
 

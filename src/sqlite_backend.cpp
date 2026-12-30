@@ -1,6 +1,7 @@
 #include "pm/database/sqlite_engine.hpp"
 #include "pm/database/store.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <filesystem>
@@ -14,7 +15,7 @@ std::int64_t now_unix_ms() {
     return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
 }
 
-constexpr std::array<sqlite::Migration, 1> k_schema_migrations = {{
+constexpr std::array<sqlite::Migration, 2> k_schema_migrations = {{
     {
         1,
         "initial_records_outbox_cursors",
@@ -79,6 +80,19 @@ constexpr std::array<sqlite::Migration, 1> k_schema_migrations = {{
         );
         )SQL",
     },
+    {
+        2,
+        "split_record_payloads_table",
+        R"SQL(
+        CREATE TABLE IF NOT EXISTS record_payloads (
+            account_id          TEXT    NOT NULL,
+            vault_id            TEXT    NOT NULL,
+            record_id           TEXT    NOT NULL,
+            payload             BLOB    NOT NULL DEFAULT X'',
+            PRIMARY KEY (account_id, vault_id, record_id)
+        );
+        )SQL",
+    },
 }};
 
 struct ExistingRecordState {
@@ -87,6 +101,32 @@ struct ExistingRecordState {
     std::uint64_t server_revision = 0;
     RecordAction action = RecordAction::Upsert;
     std::int64_t created_ms = 0;
+};
+
+/**
+ * Persistent prepared statement cache (`SQLITE_PREPARE_PERSISTENT`) owned by
+ * one `SqliteStore` connection. Declared *after* `conn_` so all statements
+ * finalize before `sqlite3_close_v2()`.
+ */
+struct StatementCache {
+    sqlite::Statement load_existing;
+    sqlite::Statement upsert_inline_raw;
+    sqlite::Statement upsert_inline_jsonb;
+    sqlite::Statement upsert_meta_split;
+    sqlite::Statement upsert_payload_split_raw;
+    sqlite::Statement upsert_payload_split_jsonb;
+    sqlite::Statement delete_payload_split;
+    sqlite::Statement insert_outbox;
+    sqlite::Statement get_meta;
+    sqlite::Statement get_full_inline;
+    sqlite::Statement get_full_split;
+    sqlite::Statement slice_lookup_inline;
+    sqlite::Statement slice_lookup_split;
+    sqlite::Statement load_cursor;
+    sqlite::Statement upsert_cursor;
+    sqlite::Statement ack_select;
+    sqlite::Statement ack_delete;
+    sqlite::Statement ack_update;
 };
 
 class SqliteStore final : public RecordStore {
@@ -100,6 +140,164 @@ public:
           conn_(std::move(conn)),
           schema_version_(schema_version) {}
 
+    Error init_statements() {
+        auto prep = [&](sqlite::Statement& slot, std::string_view sql) -> Error {
+            Error err;
+            slot = sqlite::Statement::prepare_persistent(conn_, sql, err);
+            return err;
+        };
+
+        if (auto e = prep(stmts_.load_existing,
+                          "SELECT local_revision, server_revision, action, created_ms "
+                          "FROM records WHERE account_id=?1 AND vault_id=?2 AND record_id=?3;"))
+            return e;
+
+        if (auto e = prep(stmts_.upsert_inline_raw,
+                          "INSERT INTO records ("
+                          "  account_id, vault_id, record_id, collection, parent_id, sort_key,"
+                          "  local_revision, server_revision, base_revision, key_epoch, action,"
+                          "  encoding, payload_is_json, payload_is_jsonb, payload_bytes,"
+                          "  last_operation_id, created_ms, updated_ms, summary_json, payload"
+                          ") VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,0,?14,?15,?16,?17,?18,?19) "
+                          "ON CONFLICT(account_id, vault_id, record_id) DO UPDATE SET "
+                          "  collection=excluded.collection, parent_id=excluded.parent_id, sort_key=excluded.sort_key,"
+                          "  local_revision=excluded.local_revision, server_revision=excluded.server_revision,"
+                          "  base_revision=excluded.base_revision, key_epoch=excluded.key_epoch, action=excluded.action,"
+                          "  encoding=excluded.encoding, payload_is_json=excluded.payload_is_json,"
+                          "  payload_is_jsonb=excluded.payload_is_jsonb, payload_bytes=excluded.payload_bytes,"
+                          "  last_operation_id=excluded.last_operation_id, updated_ms=excluded.updated_ms,"
+                          "  summary_json=excluded.summary_json, payload=excluded.payload;"))
+            return e;
+
+        if (sqlite::Connection::supports_jsonb()) {
+            if (auto e = prep(stmts_.upsert_inline_jsonb,
+                              "INSERT INTO records ("
+                              "  account_id, vault_id, record_id, collection, parent_id, sort_key,"
+                              "  local_revision, server_revision, base_revision, key_epoch, action,"
+                              "  encoding, payload_is_json, payload_is_jsonb, payload_bytes,"
+                              "  last_operation_id, created_ms, updated_ms, summary_json, payload"
+                              ") VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,1,?14,?15,?16,?17,?18,jsonb(?19)) "
+                              "ON CONFLICT(account_id, vault_id, record_id) DO UPDATE SET "
+                              "  collection=excluded.collection, parent_id=excluded.parent_id, sort_key=excluded.sort_key,"
+                              "  local_revision=excluded.local_revision, server_revision=excluded.server_revision,"
+                              "  base_revision=excluded.base_revision, key_epoch=excluded.key_epoch, action=excluded.action,"
+                              "  encoding=excluded.encoding, payload_is_json=excluded.payload_is_json,"
+                              "  payload_is_jsonb=excluded.payload_is_jsonb, payload_bytes=excluded.payload_bytes,"
+                              "  last_operation_id=excluded.last_operation_id, updated_ms=excluded.updated_ms,"
+                              "  summary_json=excluded.summary_json, payload=excluded.payload;"))
+                return e;
+
+            if (auto e = prep(stmts_.upsert_payload_split_jsonb,
+                              "INSERT INTO record_payloads(account_id, vault_id, record_id, payload) "
+                              "VALUES(?1, ?2, ?3, jsonb(?4)) "
+                              "ON CONFLICT(account_id, vault_id, record_id) DO UPDATE SET payload=excluded.payload;"))
+                return e;
+        }
+
+        if (auto e = prep(stmts_.upsert_meta_split,
+                          "INSERT INTO records ("
+                          "  account_id, vault_id, record_id, collection, parent_id, sort_key,"
+                          "  local_revision, server_revision, base_revision, key_epoch, action,"
+                          "  encoding, payload_is_json, payload_is_jsonb, payload_bytes,"
+                          "  last_operation_id, created_ms, updated_ms, summary_json, payload"
+                          ") VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,X'') "
+                          "ON CONFLICT(account_id, vault_id, record_id) DO UPDATE SET "
+                          "  collection=excluded.collection, parent_id=excluded.parent_id, sort_key=excluded.sort_key,"
+                          "  local_revision=excluded.local_revision, server_revision=excluded.server_revision,"
+                          "  base_revision=excluded.base_revision, key_epoch=excluded.key_epoch, action=excluded.action,"
+                          "  encoding=excluded.encoding, payload_is_json=excluded.payload_is_json,"
+                          "  payload_is_jsonb=excluded.payload_is_jsonb, payload_bytes=excluded.payload_bytes,"
+                          "  last_operation_id=excluded.last_operation_id, updated_ms=excluded.updated_ms,"
+                          "  summary_json=excluded.summary_json, payload=X'';"))
+            return e;
+
+        if (auto e = prep(stmts_.upsert_payload_split_raw,
+                          "INSERT INTO record_payloads(account_id, vault_id, record_id, payload) "
+                          "VALUES(?1, ?2, ?3, ?4) "
+                          "ON CONFLICT(account_id, vault_id, record_id) DO UPDATE SET payload=excluded.payload;"))
+            return e;
+
+        if (auto e = prep(stmts_.delete_payload_split,
+                          "DELETE FROM record_payloads WHERE account_id=?1 AND vault_id=?2 AND record_id=?3;"))
+            return e;
+
+        if (auto e = prep(stmts_.insert_outbox,
+                          "INSERT INTO outbox("
+                          "  account_id, vault_id, operation_id, record_id, collection,"
+                          "  base_revision, local_revision, key_epoch, action, encoding, wire_payload, created_ms"
+                          ") VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12);"))
+            return e;
+
+        if (auto e = prep(stmts_.get_meta,
+                          "SELECT account_id, vault_id, collection, record_id, parent_id, sort_key,"
+                          "       local_revision, server_revision, base_revision, key_epoch, action,"
+                          "       encoding, payload_is_json, payload_bytes, created_ms, updated_ms,"
+                          "       summary_json, last_operation_id "
+                          "FROM records WHERE account_id=?1 AND vault_id=?2 AND record_id=?3;"))
+            return e;
+
+        if (auto e = prep(stmts_.get_full_inline,
+                          "SELECT account_id, vault_id, collection, record_id, parent_id, sort_key,"
+                          "       local_revision, server_revision, base_revision, key_epoch, action,"
+                          "       encoding, payload_is_json, payload_bytes, created_ms, updated_ms,"
+                          "       summary_json, last_operation_id,"
+                          "       CASE WHEN payload_is_jsonb = 1 THEN CAST(json(payload) AS BLOB) ELSE payload END "
+                          "FROM records WHERE account_id=?1 AND vault_id=?2 AND record_id=?3;"))
+            return e;
+
+        if (auto e = prep(stmts_.get_full_split,
+                          "SELECT r.account_id, r.vault_id, r.collection, r.record_id, r.parent_id, r.sort_key,"
+                          "       r.local_revision, r.server_revision, r.base_revision, r.key_epoch, r.action,"
+                          "       r.encoding, r.payload_is_json, r.payload_bytes, r.created_ms, r.updated_ms,"
+                          "       r.summary_json, r.last_operation_id,"
+                          "       CASE WHEN r.payload_is_jsonb = 1"
+                          "            THEN CAST(json(COALESCE(p.payload, r.payload)) AS BLOB)"
+                          "            ELSE COALESCE(p.payload, r.payload) END "
+                          "FROM records r "
+                          "LEFT JOIN record_payloads p "
+                          "  ON p.account_id = r.account_id AND p.vault_id = r.vault_id AND p.record_id = r.record_id "
+                          "WHERE r.account_id=?1 AND r.vault_id=?2 AND r.record_id=?3;"))
+            return e;
+
+        if (auto e = prep(stmts_.slice_lookup_inline,
+                          "SELECT rowid, encoding, payload_is_jsonb "
+                          "FROM records WHERE account_id=?1 AND vault_id=?2 AND record_id=?3;"))
+            return e;
+
+        if (auto e = prep(stmts_.slice_lookup_split,
+                          "SELECT p.rowid, r.encoding, r.payload_is_jsonb "
+                          "FROM records r "
+                          "JOIN record_payloads p "
+                          "  ON p.account_id = r.account_id AND p.vault_id = r.vault_id AND p.record_id = r.record_id "
+                          "WHERE r.account_id=?1 AND r.vault_id=?2 AND r.record_id=?3;"))
+            return e;
+
+        if (auto e = prep(stmts_.load_cursor,
+                          "SELECT cursor FROM sync_cursors WHERE account_id=?1 AND vault_id=?2;"))
+            return e;
+
+        if (auto e = prep(stmts_.upsert_cursor,
+                          "INSERT INTO sync_cursors(account_id, vault_id, cursor, updated_ms) "
+                          "VALUES(?1, ?2, ?3, ?4) "
+                          "ON CONFLICT(account_id, vault_id) DO UPDATE SET cursor=excluded.cursor, updated_ms=excluded.updated_ms;"))
+            return e;
+
+        if (auto e = prep(stmts_.ack_select,
+                          "SELECT record_id FROM outbox WHERE account_id=?1 AND vault_id=?2 AND operation_id=?3;"))
+            return e;
+
+        if (auto e = prep(stmts_.ack_delete,
+                          "DELETE FROM outbox WHERE account_id=?1 AND vault_id=?2 AND operation_id=?3;"))
+            return e;
+
+        if (auto e = prep(stmts_.ack_update,
+                          "UPDATE records SET server_revision = MAX(server_revision, ?1) "
+                          "WHERE account_id=?2 AND vault_id=?3 AND record_id=?4;"))
+            return e;
+
+        return Error::ok();
+    }
+
     BackendCapabilities capabilities() const override {
         return BackendCapabilities{
             .backend_name = "sqlite",
@@ -110,40 +308,30 @@ public:
             .jsonb = sqlite::Connection::supports_jsonb(),
             .fts5 = sqlite::Connection::supports_fts5(),
             .explain_query_plan = true,
+            .incremental_blob_io = true,
         };
     }
 
     Error put_record(const PutOptions& opts,
                      std::span<const std::uint8_t> payload,
                      RecordMeta& out) override {
-        if (auto e = validate_identifier(opts.account_id, "account_id", opts_.limits.max_id_bytes))
+        std::lock_guard lock(mutex_);
+        Error err;
+        auto tx = sqlite::Transaction::begin_immediate(conn_, err);
+        if (err)
+            return err;
+        if (auto e = put_one_in_tx(opts, payload, out))
             return e;
-        if (auto e = validate_identifier(opts.vault_id, "vault_id", opts_.limits.max_id_bytes))
-            return e;
-        if (auto e = validate_identifier(opts.collection, "collection", opts_.limits.max_id_bytes))
-            return e;
-        if (auto e = validate_identifier(opts.record_id, "record_id", opts_.limits.max_id_bytes))
-            return e;
-        if (opts.queue_sync) {
-            if (auto e = validate_identifier(opts.operation_id, "operation_id", opts_.limits.max_id_bytes))
-                return e;
-        }
-        if (payload.size() > opts_.limits.max_payload_bytes)
-            return Error::make(ErrorCode::PayloadTooLarge, "payload exceeds configured max_payload_bytes");
-        if (opts.summary_json.size() > opts_.limits.max_summary_bytes)
-            return Error::make(ErrorCode::PayloadTooLarge, "summary_json exceeds configured max_summary_bytes");
-        if (opts_.strict_json && opts.payload_is_json) {
-            if (auto e = validate_json_utf8(payload, "payload"))
-                return e;
-        }
-        if (opts_.strict_json && !opts.summary_json.empty()) {
-            const auto span = std::span<const std::uint8_t>(
-                reinterpret_cast<const std::uint8_t*>(opts.summary_json.data()), opts.summary_json.size());
-            if (auto e = validate_json_utf8(span, "summary_json"))
-                return e;
-        }
-        if (opts.encrypt && (!codec_ || !codec_->is_encrypting()))
-            return Error::make(ErrorCode::EncryptionRequired, "encrypt=true requires an encrypting PayloadCodec");
+        return tx.commit();
+    }
+
+    Error put_batch(std::span<const BatchPutItem> items,
+                    std::vector<RecordMeta>& out) override {
+        out.clear();
+        if (items.size() > opts_.limits.max_batch_size)
+            return Error::make(ErrorCode::InvalidArgument, "batch exceeds max_batch_size");
+        if (items.empty())
+            return Error::ok();
 
         std::lock_guard lock(mutex_);
         Error err;
@@ -151,141 +339,16 @@ public:
         if (err)
             return err;
 
-        ExistingRecordState cur{};
-        if (auto e = load_existing(opts.account_id, opts.vault_id, opts.record_id, cur))
-            return e;
-
-        if (cur.exists && cur.action == RecordAction::Tombstone)
-            return Error::make(ErrorCode::Tombstoned, "cannot upsert a tombstoned record");
-        if (opts.expected_base_revision && *opts.expected_base_revision != cur.server_revision)
-            return Error::make(ErrorCode::Conflict, "expected_base_revision does not match stored server_revision");
-
-        const std::uint64_t base_rev = opts.expected_base_revision.value_or(cur.server_revision);
-        const std::uint64_t next_local_rev = cur.local_revision + 1;
-        const std::int64_t ts = opts.now_ms != 0 ? opts.now_ms : now_unix_ms();
-        const std::int64_t created_ms = cur.exists ? cur.created_ms : ts;
-        const std::string op_id = opts.operation_id.empty()
-                                      ? ("local-" + std::to_string(next_local_rev))
-                                      : opts.operation_id;
-
-        std::vector<std::uint8_t> wire_bytes;
-        const RecordEncoding enc = opts.encrypt ? RecordEncoding::Encrypted : RecordEncoding::Plaintext;
-        if (opts.encrypt) {
-            const CodecContext ctx{
-                .account_id = opts.account_id,
-                .vault_id = opts.vault_id,
-                .record_id = opts.record_id,
-                .operation_id = op_id,
-                .key_epoch = opts.key_epoch,
-                .action = RecordAction::Upsert,
-                .base_revision = base_rev,
-            };
-            if (auto e = codec_->seal(ctx, payload, wire_bytes))
-                return e;
-        } else {
-            wire_bytes.assign(payload.begin(), payload.end());
-        }
-
-        const bool store_as_jsonb = (!opts.encrypt) && opts.payload_is_json &&
-                                    (opts_.json_mode == JsonStorageMode::Jsonb) &&
-                                    sqlite::Connection::supports_jsonb();
-
-        const char* upsert_sql = store_as_jsonb
-            ? "INSERT INTO records ("
-              "  account_id, vault_id, record_id, collection, parent_id, sort_key,"
-              "  local_revision, server_revision, base_revision, key_epoch, action,"
-              "  encoding, payload_is_json, payload_is_jsonb, payload_bytes,"
-              "  last_operation_id, created_ms, updated_ms, summary_json, payload"
-              ") VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,1,?14,?15,?16,?17,?18,jsonb(CAST(?19 AS TEXT))) "
-              "ON CONFLICT(account_id, vault_id, record_id) DO UPDATE SET "
-              "  collection=excluded.collection, parent_id=excluded.parent_id, sort_key=excluded.sort_key,"
-              "  local_revision=excluded.local_revision, base_revision=excluded.base_revision,"
-              "  key_epoch=excluded.key_epoch, action=excluded.action, encoding=excluded.encoding,"
-              "  payload_is_json=excluded.payload_is_json, payload_is_jsonb=excluded.payload_is_jsonb,"
-              "  payload_bytes=excluded.payload_bytes, last_operation_id=excluded.last_operation_id,"
-              "  updated_ms=excluded.updated_ms, summary_json=excluded.summary_json, payload=excluded.payload;"
-            : "INSERT INTO records ("
-              "  account_id, vault_id, record_id, collection, parent_id, sort_key,"
-              "  local_revision, server_revision, base_revision, key_epoch, action,"
-              "  encoding, payload_is_json, payload_is_jsonb, payload_bytes,"
-              "  last_operation_id, created_ms, updated_ms, summary_json, payload"
-              ") VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,0,?14,?15,?16,?17,?18,?19) "
-              "ON CONFLICT(account_id, vault_id, record_id) DO UPDATE SET "
-              "  collection=excluded.collection, parent_id=excluded.parent_id, sort_key=excluded.sort_key,"
-              "  local_revision=excluded.local_revision, base_revision=excluded.base_revision,"
-              "  key_epoch=excluded.key_epoch, action=excluded.action, encoding=excluded.encoding,"
-              "  payload_is_json=excluded.payload_is_json, payload_is_jsonb=excluded.payload_is_jsonb,"
-              "  payload_bytes=excluded.payload_bytes, last_operation_id=excluded.last_operation_id,"
-              "  updated_ms=excluded.updated_ms, summary_json=excluded.summary_json, payload=excluded.payload;";
-
-        auto stmt = sqlite::Statement::prepare(conn_, upsert_sql, err);
-        if (err)
-            return err;
-        (void)stmt.bind_text(1, opts.account_id);
-        (void)stmt.bind_text(2, opts.vault_id);
-        (void)stmt.bind_text(3, opts.record_id);
-        (void)stmt.bind_text(4, opts.collection);
-        (void)stmt.bind_text(5, opts.parent_id);
-        (void)stmt.bind_int64(6, opts.sort_key);
-        (void)stmt.bind_int64(7, static_cast<std::int64_t>(next_local_rev));
-        (void)stmt.bind_int64(8, static_cast<std::int64_t>(cur.server_revision));
-        (void)stmt.bind_int64(9, static_cast<std::int64_t>(base_rev));
-        (void)stmt.bind_int64(10, static_cast<std::int64_t>(opts.key_epoch));
-        (void)stmt.bind_int(11, static_cast<int>(RecordAction::Upsert));
-        (void)stmt.bind_int(12, static_cast<int>(enc));
-        (void)stmt.bind_int(13, opts.payload_is_json ? 1 : 0);
-        (void)stmt.bind_int64(14, static_cast<std::int64_t>(payload.size()));
-        (void)stmt.bind_text(15, op_id);
-        (void)stmt.bind_int64(16, created_ms);
-        (void)stmt.bind_int64(17, ts);
-        (void)stmt.bind_text(18, opts.summary_json);
-        if (store_as_jsonb) {
-            std::string_view sv(reinterpret_cast<const char*>(wire_bytes.data()), wire_bytes.size());
-            if (auto e = stmt.bind_text(19, sv))
-                return e;
-        } else {
-            if (auto e = stmt.bind_blob(19, wire_bytes))
-                return e;
-        }
-        (void)stmt.step(err);
-        if (err)
-            return err;
-
-        if (opts.queue_sync) {
-            if (auto e = insert_outbox(opts.account_id, opts.vault_id, op_id, opts.record_id,
-                                       opts.collection, base_rev, next_local_rev, opts.key_epoch,
-                                       RecordAction::Upsert, enc, wire_bytes, ts)) {
+        out.reserve(items.size());
+        for (const auto& item : items) {
+            RecordMeta meta{};
+            if (auto e = put_one_in_tx(item.options, item.payload, meta)) {
+                out.clear();
                 return e;
             }
-            if (fault_ == FaultPoint::AfterOutboxInsert) {
-                fault_ = FaultPoint::None;
-                return Error::make(ErrorCode::InjectedFault, "injected fault after outbox insert");
-            }
+            out.push_back(std::move(meta));
         }
-
-        if (auto e = tx.commit())
-            return e;
-
-        out = RecordMeta{
-            .account_id = opts.account_id,
-            .vault_id = opts.vault_id,
-            .collection = opts.collection,
-            .record_id = opts.record_id,
-            .parent_id = opts.parent_id,
-            .sort_key = opts.sort_key,
-            .local_revision = next_local_rev,
-            .server_revision = cur.server_revision,
-            .base_revision = base_rev,
-            .key_epoch = opts.key_epoch,
-            .action = RecordAction::Upsert,
-            .encoding = enc,
-            .payload_is_json = opts.payload_is_json,
-            .payload_bytes = static_cast<std::uint64_t>(payload.size()),
-            .created_ms = created_ms,
-            .updated_ms = ts,
-            .summary_json = opts.summary_json,
-        };
-        return Error::ok();
+        return tx.commit();
     }
 
     Error delete_record(const DeleteOptions& opts, RecordMeta& out) override {
@@ -356,15 +419,25 @@ public:
         (void)stmt.bind_int64(3, static_cast<std::int64_t>(opts.key_epoch));
         (void)stmt.bind_int(4, static_cast<int>(RecordAction::Tombstone));
         (void)stmt.bind_int(5, static_cast<int>(enc));
-        (void)stmt.bind_text(6, op_id);
+        (void)stmt.bind_text_static(6, op_id);
         (void)stmt.bind_int64(7, ts);
-        (void)stmt.bind_blob(8, wire);
-        (void)stmt.bind_text(9, opts.account_id);
-        (void)stmt.bind_text(10, opts.vault_id);
-        (void)stmt.bind_text(11, opts.record_id);
+        (void)stmt.bind_blob_static(8, wire);
+        (void)stmt.bind_text_static(9, opts.account_id);
+        (void)stmt.bind_text_static(10, opts.vault_id);
+        (void)stmt.bind_text_static(11, opts.record_id);
         (void)stmt.step(err);
         if (err)
             return err;
+
+        if (opts_.payload_layout == PayloadLayout::SplitTable) {
+            sqlite::StatementResetGuard guard(stmts_.delete_payload_split);
+            (void)stmts_.delete_payload_split.bind_text_static(1, opts.account_id);
+            (void)stmts_.delete_payload_split.bind_text_static(2, opts.vault_id);
+            (void)stmts_.delete_payload_split.bind_text_static(3, opts.record_id);
+            (void)stmts_.delete_payload_split.step(err);
+            if (err)
+                return err;
+        }
 
         if (opts.queue_sync) {
             if (auto e = insert_outbox(opts.account_id, opts.vault_id, op_id, opts.record_id,
@@ -405,32 +478,73 @@ public:
                      bool include_payload,
                      Record& out) override {
         std::lock_guard lock(mutex_);
+        const sqlite::Statement& stmt =
+            !include_payload
+                ? stmts_.get_meta
+                : (opts_.payload_layout == PayloadLayout::SplitTable ? stmts_.get_full_split : stmts_.get_full_inline);
+        sqlite::StatementResetGuard guard(stmt);
+        (void)stmt.bind_text_static(1, account_id);
+        (void)stmt.bind_text_static(2, vault_id);
+        (void)stmt.bind_text_static(3, record_id);
         Error err;
-        const char* sql = include_payload
-            ? "SELECT account_id, vault_id, collection, record_id, parent_id, sort_key,"
-              "       local_revision, server_revision, base_revision, key_epoch, action,"
-              "       encoding, payload_is_json, payload_bytes, created_ms, updated_ms,"
-              "       summary_json, last_operation_id,"
-              "       CASE WHEN payload_is_jsonb = 1 THEN CAST(json(payload) AS BLOB) ELSE payload END "
-              "FROM records WHERE account_id=?1 AND vault_id=?2 AND record_id=?3;"
-            : "SELECT account_id, vault_id, collection, record_id, parent_id, sort_key,"
-              "       local_revision, server_revision, base_revision, key_epoch, action,"
-              "       encoding, payload_is_json, payload_bytes, created_ms, updated_ms,"
-              "       summary_json, last_operation_id "
-              "FROM records WHERE account_id=?1 AND vault_id=?2 AND record_id=?3;";
-
-        auto stmt = sqlite::Statement::prepare(conn_, sql, err);
-        if (err)
-            return err;
-        (void)stmt.bind_text(1, account_id);
-        (void)stmt.bind_text(2, vault_id);
-        (void)stmt.bind_text(3, record_id);
         if (!stmt.step(err)) {
             if (err)
                 return err;
             return Error::make(ErrorCode::NotFound, "record not found");
         }
         return read_record_row(stmt, include_payload, out);
+    }
+
+    Error read_payload_slice(std::string_view account_id,
+                             std::string_view vault_id,
+                             std::string_view record_id,
+                             std::uint64_t offset,
+                             std::span<std::uint8_t> dst,
+                             std::size_t& bytes_read_out) override {
+        bytes_read_out = 0;
+        std::lock_guard lock(mutex_);
+
+        const bool split = (opts_.payload_layout == PayloadLayout::SplitTable);
+        const sqlite::Statement& lookup = split ? stmts_.slice_lookup_split : stmts_.slice_lookup_inline;
+        std::int64_t rowid = 0;
+        RecordEncoding enc = RecordEncoding::Plaintext;
+        bool is_jsonb = false;
+        {
+            sqlite::StatementResetGuard guard(lookup);
+            (void)lookup.bind_text_static(1, account_id);
+            (void)lookup.bind_text_static(2, vault_id);
+            (void)lookup.bind_text_static(3, record_id);
+            Error err;
+            if (!lookup.step(err)) {
+                if (err)
+                    return err;
+                return Error::make(ErrorCode::NotFound, "record payload not found");
+            }
+            rowid = lookup.column_int64(0);
+            enc = static_cast<RecordEncoding>(lookup.column_int(1));
+            is_jsonb = lookup.column_int(2) != 0;
+        }
+
+        if (enc != RecordEncoding::Plaintext)
+            return Error::make(ErrorCode::EncryptionRequired, "incremental slice read is disallowed on encrypted records");
+        if (is_jsonb)
+            return Error::make(ErrorCode::InvalidArgument, "incremental slice read requires raw text/blob storage, not JSONB");
+
+        Error err;
+        auto blob = sqlite::BlobHandle::open_readonly(
+            conn_, split ? "record_payloads" : "records", "payload", rowid, err);
+        if (err)
+            return err;
+
+        const std::size_t total = blob.size();
+        if (offset >= total || dst.empty())
+            return Error::ok();
+
+        const std::size_t to_read = std::min<std::size_t>(dst.size(), total - static_cast<std::size_t>(offset));
+        if (auto e = blob.read(static_cast<std::size_t>(offset), dst.subspan(0, to_read)))
+            return e;
+        bytes_read_out = to_read;
+        return Error::ok();
     }
 
     Error query_records(const QueryOptions& opts, std::vector<Record>& out) override {
@@ -440,7 +554,7 @@ public:
         std::vector<std::string> text_binds;
         std::vector<std::int64_t> int_binds;
         std::vector<bool> bind_is_int;
-        build_query_sql(opts, false, sql, text_binds, int_binds, bind_is_int);
+        build_query_sql(opts, opts_.payload_layout, false, sql, text_binds, int_binds, bind_is_int);
 
         Error err;
         auto stmt = sqlite::Statement::prepare(conn_, sql, err);
@@ -478,8 +592,8 @@ public:
         auto stmt = sqlite::Statement::prepare(conn_, sql, err);
         if (err)
             return err;
-        (void)stmt.bind_text(1, account_id);
-        (void)stmt.bind_text(2, vault_id);
+        (void)stmt.bind_text_static(1, account_id);
+        (void)stmt.bind_text_static(2, vault_id);
         if (limit != 0)
             (void)stmt.bind_int64(3, static_cast<std::int64_t>(limit));
 
@@ -516,51 +630,35 @@ public:
 
         std::string record_id;
         {
-            auto sel = sqlite::Statement::prepare(
-                conn_,
-                "SELECT record_id FROM outbox WHERE account_id=?1 AND vault_id=?2 AND operation_id=?3;",
-                err);
-            if (err)
-                return err;
-            (void)sel.bind_text(1, account_id);
-            (void)sel.bind_text(2, vault_id);
-            (void)sel.bind_text(3, operation_id);
-            if (!sel.step(err)) {
+            sqlite::StatementResetGuard guard(stmts_.ack_select);
+            (void)stmts_.ack_select.bind_text_static(1, account_id);
+            (void)stmts_.ack_select.bind_text_static(2, vault_id);
+            (void)stmts_.ack_select.bind_text_static(3, operation_id);
+            if (!stmts_.ack_select.step(err)) {
                 if (err)
                     return err;
                 return Error::make(ErrorCode::NotFound, "outbox operation not found");
             }
-            record_id = sel.column_text(0);
+            record_id = stmts_.ack_select.column_text(0);
         }
 
         {
-            auto del = sqlite::Statement::prepare(
-                conn_,
-                "DELETE FROM outbox WHERE account_id=?1 AND vault_id=?2 AND operation_id=?3;",
-                err);
-            if (err)
-                return err;
-            (void)del.bind_text(1, account_id);
-            (void)del.bind_text(2, vault_id);
-            (void)del.bind_text(3, operation_id);
-            (void)del.step(err);
+            sqlite::StatementResetGuard guard(stmts_.ack_delete);
+            (void)stmts_.ack_delete.bind_text_static(1, account_id);
+            (void)stmts_.ack_delete.bind_text_static(2, vault_id);
+            (void)stmts_.ack_delete.bind_text_static(3, operation_id);
+            (void)stmts_.ack_delete.step(err);
             if (err)
                 return err;
         }
 
         {
-            auto upd = sqlite::Statement::prepare(
-                conn_,
-                "UPDATE records SET server_revision = MAX(server_revision, ?1) "
-                "WHERE account_id=?2 AND vault_id=?3 AND record_id=?4;",
-                err);
-            if (err)
-                return err;
-            (void)upd.bind_int64(1, static_cast<std::int64_t>(server_revision));
-            (void)upd.bind_text(2, account_id);
-            (void)upd.bind_text(3, vault_id);
-            (void)upd.bind_text(4, record_id);
-            (void)upd.step(err);
+            sqlite::StatementResetGuard guard(stmts_.ack_update);
+            (void)stmts_.ack_update.bind_int64(1, static_cast<std::int64_t>(server_revision));
+            (void)stmts_.ack_update.bind_text_static(2, account_id);
+            (void)stmts_.ack_update.bind_text_static(3, vault_id);
+            (void)stmts_.ack_update.bind_text_static(4, record_id);
+            (void)stmts_.ack_update.step(err);
             if (err)
                 return err;
         }
@@ -609,6 +707,7 @@ public:
                 return Error::make(ErrorCode::PayloadTooLarge, "remote payload exceeds max_payload_bytes");
 
             std::vector<std::uint8_t> verified_plain;
+            std::span<const std::uint8_t> plain_span = ch.wire_payload;
             if (ch.encoding == RecordEncoding::Encrypted) {
                 if (!codec_ || !codec_->is_encrypting())
                     return Error::make(ErrorCode::EncryptionRequired, "cannot pull encrypted record without encrypting codec");
@@ -623,12 +722,11 @@ public:
                 };
                 if (auto e = codec_->open(ctx, ch.wire_payload, verified_plain))
                     return e;
-            } else {
-                verified_plain = ch.wire_payload;
+                plain_span = verified_plain;
             }
 
             if (ch.action == RecordAction::Upsert && opts_.strict_json && ch.payload_is_json) {
-                if (auto e = validate_json_utf8(verified_plain, "remote payload"))
+                if (auto e = validate_json_utf8(plain_span, "remote payload"))
                     return e;
             }
 
@@ -656,68 +754,15 @@ public:
             const std::uint64_t base_rev = ch.server_revision > 0 ? ch.server_revision - 1 : 0;
             const std::int64_t created_ms = cur.exists ? cur.created_ms : ch.updated_ms;
 
-            const char* sql = store_as_jsonb
-                ? "INSERT INTO records ("
-                  "  account_id, vault_id, record_id, collection, parent_id, sort_key,"
-                  "  local_revision, server_revision, base_revision, key_epoch, action,"
-                  "  encoding, payload_is_json, payload_is_jsonb, payload_bytes,"
-                  "  last_operation_id, created_ms, updated_ms, summary_json, payload"
-                  ") VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,1,?14,?15,?16,?17,?18,jsonb(CAST(?19 AS TEXT))) "
-                  "ON CONFLICT(account_id, vault_id, record_id) DO UPDATE SET "
-                  "  collection=excluded.collection, parent_id=excluded.parent_id, sort_key=excluded.sort_key,"
-                  "  local_revision=excluded.local_revision, server_revision=excluded.server_revision,"
-                  "  base_revision=excluded.base_revision, key_epoch=excluded.key_epoch, action=excluded.action,"
-                  "  encoding=excluded.encoding, payload_is_json=excluded.payload_is_json,"
-                  "  payload_is_jsonb=excluded.payload_is_jsonb, payload_bytes=excluded.payload_bytes,"
-                  "  last_operation_id=excluded.last_operation_id, updated_ms=excluded.updated_ms,"
-                  "  summary_json=excluded.summary_json, payload=excluded.payload;"
-                : "INSERT INTO records ("
-                  "  account_id, vault_id, record_id, collection, parent_id, sort_key,"
-                  "  local_revision, server_revision, base_revision, key_epoch, action,"
-                  "  encoding, payload_is_json, payload_is_jsonb, payload_bytes,"
-                  "  last_operation_id, created_ms, updated_ms, summary_json, payload"
-                  ") VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,0,?14,?15,?16,?17,?18,?19) "
-                  "ON CONFLICT(account_id, vault_id, record_id) DO UPDATE SET "
-                  "  collection=excluded.collection, parent_id=excluded.parent_id, sort_key=excluded.sort_key,"
-                  "  local_revision=excluded.local_revision, server_revision=excluded.server_revision,"
-                  "  base_revision=excluded.base_revision, key_epoch=excluded.key_epoch, action=excluded.action,"
-                  "  encoding=excluded.encoding, payload_is_json=excluded.payload_is_json,"
-                  "  payload_is_jsonb=excluded.payload_is_jsonb, payload_bytes=excluded.payload_bytes,"
-                  "  last_operation_id=excluded.last_operation_id, updated_ms=excluded.updated_ms,"
-                  "  summary_json=excluded.summary_json, payload=excluded.payload;";
-
-            auto stmt = sqlite::Statement::prepare(conn_, sql, err);
-            if (err)
-                return err;
-            (void)stmt.bind_text(1, ch.account_id);
-            (void)stmt.bind_text(2, ch.vault_id);
-            (void)stmt.bind_text(3, ch.record_id);
-            (void)stmt.bind_text(4, ch.collection);
-            (void)stmt.bind_text(5, ch.parent_id);
-            (void)stmt.bind_int64(6, ch.sort_key);
-            (void)stmt.bind_int64(7, static_cast<std::int64_t>(next_local_rev));
-            (void)stmt.bind_int64(8, static_cast<std::int64_t>(ch.server_revision));
-            (void)stmt.bind_int64(9, static_cast<std::int64_t>(base_rev));
-            (void)stmt.bind_int64(10, static_cast<std::int64_t>(ch.key_epoch));
-            (void)stmt.bind_int(11, static_cast<int>(ch.action));
-            (void)stmt.bind_int(12, static_cast<int>(ch.encoding));
-            (void)stmt.bind_int(13, (!is_tombstone && ch.payload_is_json) ? 1 : 0);
-            (void)stmt.bind_int64(14, static_cast<std::int64_t>(verified_plain.size()));
-            (void)stmt.bind_text(15, ch.operation_id);
-            (void)stmt.bind_int64(16, created_ms);
-            (void)stmt.bind_int64(17, ch.updated_ms);
-            (void)stmt.bind_text(18, is_tombstone ? std::string_view{} : std::string_view(ch.summary_json));
-            if (store_as_jsonb) {
-                std::string_view sv(reinterpret_cast<const char*>(ch.wire_payload.data()), ch.wire_payload.size());
-                if (auto e = stmt.bind_text(19, sv))
-                    return e;
-            } else {
-                if (auto e = stmt.bind_blob(19, ch.wire_payload))
-                    return e;
+            if (auto e = write_record_row(ch.account_id, ch.vault_id, ch.record_id, ch.collection,
+                                          ch.parent_id, ch.sort_key, next_local_rev, ch.server_revision,
+                                          base_rev, ch.key_epoch, ch.action, ch.encoding,
+                                          (!is_tombstone && ch.payload_is_json), store_as_jsonb,
+                                          plain_span.size(), ch.operation_id, created_ms, ch.updated_ms,
+                                          is_tombstone ? std::string_view{} : std::string_view(ch.summary_json),
+                                          ch.wire_payload)) {
+                return e;
             }
-            (void)stmt.step(err);
-            if (err)
-                return err;
 
             staged.applied++;
             if (fault_ == FaultPoint::MidPullBatch && idx == 0) {
@@ -727,19 +772,12 @@ public:
         }
 
         {
-            auto cur_stmt = sqlite::Statement::prepare(
-                conn_,
-                "INSERT INTO sync_cursors(account_id, vault_id, cursor, updated_ms) "
-                "VALUES(?1, ?2, ?3, ?4) "
-                "ON CONFLICT(account_id, vault_id) DO UPDATE SET cursor=excluded.cursor, updated_ms=excluded.updated_ms;",
-                err);
-            if (err)
-                return err;
-            (void)cur_stmt.bind_text(1, account_id);
-            (void)cur_stmt.bind_text(2, vault_id);
-            (void)cur_stmt.bind_int64(3, static_cast<std::int64_t>(next_cursor));
-            (void)cur_stmt.bind_int64(4, now_unix_ms());
-            (void)cur_stmt.step(err);
+            sqlite::StatementResetGuard guard(stmts_.upsert_cursor);
+            (void)stmts_.upsert_cursor.bind_text_static(1, account_id);
+            (void)stmts_.upsert_cursor.bind_text_static(2, vault_id);
+            (void)stmts_.upsert_cursor.bind_int64(3, static_cast<std::int64_t>(next_cursor));
+            (void)stmts_.upsert_cursor.bind_int64(4, now_unix_ms());
+            (void)stmts_.upsert_cursor.step(err);
             if (err)
                 return err;
         }
@@ -762,7 +800,7 @@ public:
         std::vector<std::string> text_binds;
         std::vector<std::int64_t> int_binds;
         std::vector<bool> bind_is_int;
-        build_query_sql(opts, true, sql, text_binds, int_binds, bind_is_int);
+        build_query_sql(opts, opts_.payload_layout, true, sql, text_binds, int_binds, bind_is_int);
 
         Error err;
         auto stmt = sqlite::Statement::prepare(conn_, sql, err);
@@ -829,6 +867,7 @@ public:
             .backend = "sqlite",
             .backend_version = sqlite::Connection::lib_version(),
             .json_mode = json_storage_mode_name(opts_.json_mode),
+            .payload_layout = payload_layout_name(opts_.payload_layout),
             .schema_version = schema_version_,
             .wal_enabled = (journal_mode == "wal" || journal_mode == "WAL"),
             .jsonb_supported = sqlite::Connection::supports_jsonb(),
@@ -850,28 +889,233 @@ public:
     }
 
 private:
+    Error put_one_in_tx(const PutOptions& opts,
+                        std::span<const std::uint8_t> payload,
+                        RecordMeta& out) {
+        if (auto e = validate_identifier(opts.account_id, "account_id", opts_.limits.max_id_bytes))
+            return e;
+        if (auto e = validate_identifier(opts.vault_id, "vault_id", opts_.limits.max_id_bytes))
+            return e;
+        if (auto e = validate_identifier(opts.collection, "collection", opts_.limits.max_id_bytes))
+            return e;
+        if (auto e = validate_identifier(opts.record_id, "record_id", opts_.limits.max_id_bytes))
+            return e;
+        if (opts.queue_sync) {
+            if (auto e = validate_identifier(opts.operation_id, "operation_id", opts_.limits.max_id_bytes))
+                return e;
+        }
+        if (payload.size() > opts_.limits.max_payload_bytes)
+            return Error::make(ErrorCode::PayloadTooLarge, "payload exceeds configured max_payload_bytes");
+        if (opts.summary_json.size() > opts_.limits.max_summary_bytes)
+            return Error::make(ErrorCode::PayloadTooLarge, "summary_json exceeds configured max_summary_bytes");
+        if (opts_.strict_json && opts.payload_is_json) {
+            if (auto e = validate_json_utf8(payload, "payload"))
+                return e;
+        }
+        if (opts_.strict_json && !opts.summary_json.empty()) {
+            const auto span = std::span<const std::uint8_t>(
+                reinterpret_cast<const std::uint8_t*>(opts.summary_json.data()), opts.summary_json.size());
+            if (auto e = validate_json_utf8(span, "summary_json"))
+                return e;
+        }
+        if (opts.encrypt && (!codec_ || !codec_->is_encrypting()))
+            return Error::make(ErrorCode::EncryptionRequired, "encrypt=true requires an encrypting PayloadCodec");
+
+        ExistingRecordState cur{};
+        if (auto e = load_existing(opts.account_id, opts.vault_id, opts.record_id, cur))
+            return e;
+
+        if (cur.exists && cur.action == RecordAction::Tombstone)
+            return Error::make(ErrorCode::Tombstoned, "cannot upsert a tombstoned record");
+        if (opts.expected_base_revision && *opts.expected_base_revision != cur.server_revision)
+            return Error::make(ErrorCode::Conflict, "expected_base_revision does not match stored server_revision");
+
+        const std::uint64_t base_rev = opts.expected_base_revision.value_or(cur.server_revision);
+        const std::uint64_t next_local_rev = cur.local_revision + 1;
+        const std::int64_t ts = opts.now_ms != 0 ? opts.now_ms : now_unix_ms();
+        const std::int64_t created_ms = cur.exists ? cur.created_ms : ts;
+        const std::string op_id = opts.operation_id.empty()
+                                      ? ("local-" + std::to_string(next_local_rev))
+                                      : opts.operation_id;
+
+        std::vector<std::uint8_t> sealed_buf;
+        std::span<const std::uint8_t> wire_span = payload;
+        const RecordEncoding enc = opts.encrypt ? RecordEncoding::Encrypted : RecordEncoding::Plaintext;
+        if (opts.encrypt) {
+            const CodecContext ctx{
+                .account_id = opts.account_id,
+                .vault_id = opts.vault_id,
+                .record_id = opts.record_id,
+                .operation_id = op_id,
+                .key_epoch = opts.key_epoch,
+                .action = RecordAction::Upsert,
+                .base_revision = base_rev,
+            };
+            if (auto e = codec_->seal(ctx, payload, sealed_buf))
+                return e;
+            wire_span = sealed_buf;
+        }
+
+        const bool store_as_jsonb = (!opts.encrypt) && opts.payload_is_json &&
+                                    (opts_.json_mode == JsonStorageMode::Jsonb) &&
+                                    sqlite::Connection::supports_jsonb();
+
+        if (auto e = write_record_row(opts.account_id, opts.vault_id, opts.record_id, opts.collection,
+                                      opts.parent_id, opts.sort_key, next_local_rev, cur.server_revision,
+                                      base_rev, opts.key_epoch, RecordAction::Upsert, enc,
+                                      opts.payload_is_json, store_as_jsonb, payload.size(), op_id,
+                                      created_ms, ts, opts.summary_json, wire_span)) {
+            return e;
+        }
+
+        if (opts.queue_sync) {
+            if (auto e = insert_outbox(opts.account_id, opts.vault_id, op_id, opts.record_id,
+                                       opts.collection, base_rev, next_local_rev, opts.key_epoch,
+                                       RecordAction::Upsert, enc, wire_span, ts)) {
+                return e;
+            }
+            if (fault_ == FaultPoint::AfterOutboxInsert) {
+                fault_ = FaultPoint::None;
+                return Error::make(ErrorCode::InjectedFault, "injected fault after outbox insert");
+            }
+        }
+
+        out = RecordMeta{
+            .account_id = opts.account_id,
+            .vault_id = opts.vault_id,
+            .collection = opts.collection,
+            .record_id = opts.record_id,
+            .parent_id = opts.parent_id,
+            .sort_key = opts.sort_key,
+            .local_revision = next_local_rev,
+            .server_revision = cur.server_revision,
+            .base_revision = base_rev,
+            .key_epoch = opts.key_epoch,
+            .action = RecordAction::Upsert,
+            .encoding = enc,
+            .payload_is_json = opts.payload_is_json,
+            .payload_bytes = static_cast<std::uint64_t>(payload.size()),
+            .created_ms = created_ms,
+            .updated_ms = ts,
+            .summary_json = opts.summary_json,
+        };
+        return Error::ok();
+    }
+
+    Error write_record_row(std::string_view account_id,
+                           std::string_view vault_id,
+                           std::string_view record_id,
+                           std::string_view collection,
+                           std::string_view parent_id,
+                           std::int64_t sort_key,
+                           std::uint64_t local_rev,
+                           std::uint64_t server_rev,
+                           std::uint64_t base_rev,
+                           std::uint32_t key_epoch,
+                           RecordAction action,
+                           RecordEncoding enc,
+                           bool payload_is_json,
+                           bool store_as_jsonb,
+                           std::size_t plain_bytes,
+                           std::string_view op_id,
+                           std::int64_t created_ms,
+                           std::int64_t updated_ms,
+                           std::string_view summary_json,
+                           std::span<const std::uint8_t> wire_span) const {
+        Error err;
+        if (opts_.payload_layout == PayloadLayout::SplitTable) {
+            {
+                sqlite::StatementResetGuard guard(stmts_.upsert_meta_split);
+                (void)stmts_.upsert_meta_split.bind_text_static(1, account_id);
+                (void)stmts_.upsert_meta_split.bind_text_static(2, vault_id);
+                (void)stmts_.upsert_meta_split.bind_text_static(3, record_id);
+                (void)stmts_.upsert_meta_split.bind_text_static(4, collection);
+                (void)stmts_.upsert_meta_split.bind_text_static(5, parent_id);
+                (void)stmts_.upsert_meta_split.bind_int64(6, sort_key);
+                (void)stmts_.upsert_meta_split.bind_int64(7, static_cast<std::int64_t>(local_rev));
+                (void)stmts_.upsert_meta_split.bind_int64(8, static_cast<std::int64_t>(server_rev));
+                (void)stmts_.upsert_meta_split.bind_int64(9, static_cast<std::int64_t>(base_rev));
+                (void)stmts_.upsert_meta_split.bind_int64(10, static_cast<std::int64_t>(key_epoch));
+                (void)stmts_.upsert_meta_split.bind_int(11, static_cast<int>(action));
+                (void)stmts_.upsert_meta_split.bind_int(12, static_cast<int>(enc));
+                (void)stmts_.upsert_meta_split.bind_int(13, payload_is_json ? 1 : 0);
+                (void)stmts_.upsert_meta_split.bind_int(14, store_as_jsonb ? 1 : 0);
+                (void)stmts_.upsert_meta_split.bind_int64(15, static_cast<std::int64_t>(plain_bytes));
+                (void)stmts_.upsert_meta_split.bind_text_static(16, op_id);
+                (void)stmts_.upsert_meta_split.bind_int64(17, created_ms);
+                (void)stmts_.upsert_meta_split.bind_int64(18, updated_ms);
+                (void)stmts_.upsert_meta_split.bind_text_static(19, summary_json);
+                (void)stmts_.upsert_meta_split.step(err);
+                if (err)
+                    return err;
+            }
+            const sqlite::Statement& pstmt = store_as_jsonb ? stmts_.upsert_payload_split_jsonb
+                                                            : stmts_.upsert_payload_split_raw;
+            sqlite::StatementResetGuard pguard(pstmt);
+            (void)pstmt.bind_text_static(1, account_id);
+            (void)pstmt.bind_text_static(2, vault_id);
+            (void)pstmt.bind_text_static(3, record_id);
+            if (store_as_jsonb) {
+                std::string_view sv(reinterpret_cast<const char*>(wire_span.data()), wire_span.size());
+                if (auto e = pstmt.bind_text_static(4, sv))
+                    return e;
+            } else {
+                if (auto e = pstmt.bind_blob_static(4, wire_span))
+                    return e;
+            }
+            (void)pstmt.step(err);
+            return err;
+        }
+
+        // Inline payload layout
+        const sqlite::Statement& stmt = store_as_jsonb ? stmts_.upsert_inline_jsonb : stmts_.upsert_inline_raw;
+        sqlite::StatementResetGuard guard(stmt);
+        (void)stmt.bind_text_static(1, account_id);
+        (void)stmt.bind_text_static(2, vault_id);
+        (void)stmt.bind_text_static(3, record_id);
+        (void)stmt.bind_text_static(4, collection);
+        (void)stmt.bind_text_static(5, parent_id);
+        (void)stmt.bind_int64(6, sort_key);
+        (void)stmt.bind_int64(7, static_cast<std::int64_t>(local_rev));
+        (void)stmt.bind_int64(8, static_cast<std::int64_t>(server_rev));
+        (void)stmt.bind_int64(9, static_cast<std::int64_t>(base_rev));
+        (void)stmt.bind_int64(10, static_cast<std::int64_t>(key_epoch));
+        (void)stmt.bind_int(11, static_cast<int>(action));
+        (void)stmt.bind_int(12, static_cast<int>(enc));
+        (void)stmt.bind_int(13, payload_is_json ? 1 : 0);
+        (void)stmt.bind_int64(14, static_cast<std::int64_t>(plain_bytes));
+        (void)stmt.bind_text_static(15, op_id);
+        (void)stmt.bind_int64(16, created_ms);
+        (void)stmt.bind_int64(17, updated_ms);
+        (void)stmt.bind_text_static(18, summary_json);
+        if (store_as_jsonb) {
+            std::string_view sv(reinterpret_cast<const char*>(wire_span.data()), wire_span.size());
+            if (auto e = stmt.bind_text_static(19, sv))
+                return e;
+        } else {
+            if (auto e = stmt.bind_blob_static(19, wire_span))
+                return e;
+        }
+        (void)stmt.step(err);
+        return err;
+    }
+
     Error load_existing(std::string_view account_id,
                         std::string_view vault_id,
                         std::string_view record_id,
                         ExistingRecordState& out) const {
         out = {};
+        sqlite::StatementResetGuard guard(stmts_.load_existing);
+        (void)stmts_.load_existing.bind_text_static(1, account_id);
+        (void)stmts_.load_existing.bind_text_static(2, vault_id);
+        (void)stmts_.load_existing.bind_text_static(3, record_id);
         Error err;
-        auto stmt = sqlite::Statement::prepare(
-            conn_,
-            "SELECT local_revision, server_revision, action, created_ms "
-            "FROM records WHERE account_id=?1 AND vault_id=?2 AND record_id=?3;",
-            err);
-        if (err)
-            return err;
-        (void)stmt.bind_text(1, account_id);
-        (void)stmt.bind_text(2, vault_id);
-        (void)stmt.bind_text(3, record_id);
-        if (stmt.step(err)) {
+        if (stmts_.load_existing.step(err)) {
             out.exists = true;
-            out.local_revision = static_cast<std::uint64_t>(stmt.column_int64(0));
-            out.server_revision = static_cast<std::uint64_t>(stmt.column_int64(1));
-            out.action = static_cast<RecordAction>(stmt.column_int(2));
-            out.created_ms = stmt.column_int64(3);
+            out.local_revision = static_cast<std::uint64_t>(stmts_.load_existing.column_int64(0));
+            out.server_revision = static_cast<std::uint64_t>(stmts_.load_existing.column_int64(1));
+            out.action = static_cast<RecordAction>(stmts_.load_existing.column_int(2));
+            out.created_ms = stmts_.load_existing.column_int64(3);
         }
         return err;
     }
@@ -880,17 +1124,12 @@ private:
                              std::string_view vault_id,
                              std::uint64_t& cursor_out) const {
         cursor_out = 0;
+        sqlite::StatementResetGuard guard(stmts_.load_cursor);
+        (void)stmts_.load_cursor.bind_text_static(1, account_id);
+        (void)stmts_.load_cursor.bind_text_static(2, vault_id);
         Error err;
-        auto stmt = sqlite::Statement::prepare(
-            conn_,
-            "SELECT cursor FROM sync_cursors WHERE account_id=?1 AND vault_id=?2;",
-            err);
-        if (err)
-            return err;
-        (void)stmt.bind_text(1, account_id);
-        (void)stmt.bind_text(2, vault_id);
-        if (stmt.step(err))
-            cursor_out = static_cast<std::uint64_t>(stmt.column_int64(0));
+        if (stmts_.load_cursor.step(err))
+            cursor_out = static_cast<std::uint64_t>(stmts_.load_cursor.column_int64(0));
         return err;
     }
 
@@ -906,29 +1145,21 @@ private:
                         RecordEncoding enc,
                         std::span<const std::uint8_t> wire_payload,
                         std::int64_t created_ms) const {
+        sqlite::StatementResetGuard guard(stmts_.insert_outbox);
+        (void)stmts_.insert_outbox.bind_text_static(1, account_id);
+        (void)stmts_.insert_outbox.bind_text_static(2, vault_id);
+        (void)stmts_.insert_outbox.bind_text_static(3, operation_id);
+        (void)stmts_.insert_outbox.bind_text_static(4, record_id);
+        (void)stmts_.insert_outbox.bind_text_static(5, collection);
+        (void)stmts_.insert_outbox.bind_int64(6, static_cast<std::int64_t>(base_rev));
+        (void)stmts_.insert_outbox.bind_int64(7, static_cast<std::int64_t>(local_rev));
+        (void)stmts_.insert_outbox.bind_int64(8, static_cast<std::int64_t>(key_epoch));
+        (void)stmts_.insert_outbox.bind_int(9, static_cast<int>(action));
+        (void)stmts_.insert_outbox.bind_int(10, static_cast<int>(enc));
+        (void)stmts_.insert_outbox.bind_blob_static(11, wire_payload);
+        (void)stmts_.insert_outbox.bind_int64(12, created_ms);
         Error err;
-        auto stmt = sqlite::Statement::prepare(
-            conn_,
-            "INSERT INTO outbox("
-            "  account_id, vault_id, operation_id, record_id, collection,"
-            "  base_revision, local_revision, key_epoch, action, encoding, wire_payload, created_ms"
-            ") VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12);",
-            err);
-        if (err)
-            return err;
-        (void)stmt.bind_text(1, account_id);
-        (void)stmt.bind_text(2, vault_id);
-        (void)stmt.bind_text(3, operation_id);
-        (void)stmt.bind_text(4, record_id);
-        (void)stmt.bind_text(5, collection);
-        (void)stmt.bind_int64(6, static_cast<std::int64_t>(base_rev));
-        (void)stmt.bind_int64(7, static_cast<std::int64_t>(local_rev));
-        (void)stmt.bind_int64(8, static_cast<std::int64_t>(key_epoch));
-        (void)stmt.bind_int(9, static_cast<int>(action));
-        (void)stmt.bind_int(10, static_cast<int>(enc));
-        (void)stmt.bind_blob(11, wire_payload);
-        (void)stmt.bind_int64(12, created_ms);
-        (void)stmt.step(err);
+        (void)stmts_.insert_outbox.step(err);
         if (err.code == ErrorCode::Conflict)
             return Error::make(ErrorCode::AlreadyExists, "operation_id already exists in outbox");
         return err;
@@ -954,14 +1185,14 @@ private:
             .updated_ms = stmt.column_int64(15),
             .summary_json = stmt.column_text(16),
         };
-        const std::string last_op_id = stmt.column_text(17);
+        const std::string_view last_op_id = stmt.column_text_view(17);
         out.payload.clear();
         if (!include_payload)
             return Error::ok();
 
-        std::vector<std::uint8_t> raw = stmt.column_blob(18);
+        const auto raw_view = stmt.column_blob_view(18);
         if (out.meta.encoding == RecordEncoding::Plaintext) {
-            out.payload = std::move(raw);
+            out.payload.assign(raw_view.begin(), raw_view.end());
             return Error::ok();
         }
         if (!codec_ || !codec_->is_encrypting())
@@ -970,15 +1201,16 @@ private:
             .account_id = out.meta.account_id,
             .vault_id = out.meta.vault_id,
             .record_id = out.meta.record_id,
-            .operation_id = last_op_id,
+            .operation_id = std::string(last_op_id),
             .key_epoch = out.meta.key_epoch,
             .action = out.meta.action,
             .base_revision = out.meta.base_revision,
         };
-        return codec_->open(ctx, raw, out.payload);
+        return codec_->open(ctx, raw_view, out.payload);
     }
 
     static void build_query_sql(const QueryOptions& opts,
+                                PayloadLayout layout,
                                 bool explain,
                                 std::string& sql,
                                 std::vector<std::string>& text_binds,
@@ -995,41 +1227,60 @@ private:
             return "?" + std::to_string(bind_is_int.size());
         };
 
+        const bool need_payload_join =
+            (layout == PayloadLayout::SplitTable) &&
+            (opts.include_payload || (!opts.json_path.empty() && opts.filter_on_payload));
+
         sql = explain ? "EXPLAIN QUERY PLAN " : "";
-        sql += "SELECT account_id, vault_id, collection, record_id, parent_id, sort_key,"
-               "       local_revision, server_revision, base_revision, key_epoch, action,"
-               "       encoding, payload_is_json, payload_bytes, created_ms, updated_ms,"
-               "       summary_json, last_operation_id";
+        sql += "SELECT r.account_id, r.vault_id, r.collection, r.record_id, r.parent_id, r.sort_key,"
+               "       r.local_revision, r.server_revision, r.base_revision, r.key_epoch, r.action,"
+               "       r.encoding, r.payload_is_json, r.payload_bytes, r.created_ms, r.updated_ms,"
+               "       r.summary_json, r.last_operation_id";
         if (opts.include_payload) {
-            sql += ", CASE WHEN payload_is_jsonb = 1 THEN CAST(json(payload) AS BLOB) ELSE payload END";
+            if (need_payload_join) {
+                sql += ", CASE WHEN r.payload_is_jsonb = 1"
+                       "       THEN CAST(json(COALESCE(p.payload, r.payload)) AS BLOB)"
+                       "       ELSE COALESCE(p.payload, r.payload) END";
+            } else {
+                sql += ", CASE WHEN r.payload_is_jsonb = 1 THEN CAST(json(r.payload) AS BLOB) ELSE r.payload END";
+            }
         }
-        sql += " FROM records WHERE account_id=" + push_text(opts.account_id);
-        sql += " AND vault_id=" + push_text(opts.vault_id);
+        sql += " FROM records r";
+        if (need_payload_join) {
+            sql += " LEFT JOIN record_payloads p"
+                   " ON p.account_id = r.account_id AND p.vault_id = r.vault_id AND p.record_id = r.record_id";
+        }
+        sql += " WHERE r.account_id=" + push_text(opts.account_id);
+        sql += " AND r.vault_id=" + push_text(opts.vault_id);
         if (!opts.collection.empty())
-            sql += " AND collection=" + push_text(opts.collection);
+            sql += " AND r.collection=" + push_text(opts.collection);
         if (!opts.parent_id.empty())
-            sql += " AND parent_id=" + push_text(opts.parent_id);
+            sql += " AND r.parent_id=" + push_text(opts.parent_id);
         if (!opts.include_tombstones)
-            sql += " AND action=1";
+            sql += " AND r.action=1";
         if (opts.after_sort_key) {
             sql += opts.newest_first
-                       ? (" AND sort_key < " + push_int(*opts.after_sort_key))
-                       : (" AND sort_key > " + push_int(*opts.after_sort_key));
+                       ? (" AND r.sort_key < " + push_int(*opts.after_sort_key))
+                       : (" AND r.sort_key > " + push_int(*opts.after_sort_key));
         }
         if (!opts.json_path.empty()) {
             const std::string p = push_text(opts.json_path);
             const std::string v = push_text(opts.json_equals);
             if (opts.filter_on_payload) {
-                sql += " AND encoding=0 AND payload_is_json=1"
-                       " AND CAST(json_extract(CASE WHEN payload_is_jsonb=1 THEN payload ELSE CAST(payload AS TEXT) END, " +
-                       p + ") AS TEXT) = " + v;
+                const char* col = need_payload_join ? "COALESCE(p.payload, r.payload)" : "r.payload";
+                sql += " AND r.encoding=0 AND r.payload_is_json=1"
+                       " AND CAST(json_extract(CASE WHEN r.payload_is_jsonb=1 THEN ";
+                sql += col;
+                sql += " ELSE CAST(";
+                sql += col;
+                sql += " AS TEXT) END, " + p + ") AS TEXT) = " + v;
             } else {
-                sql += " AND summary_json <> '' AND CAST(json_extract(summary_json, " + p + ") AS TEXT) = " + v;
+                sql += " AND r.summary_json <> '' AND CAST(json_extract(r.summary_json, " + p + ") AS TEXT) = " + v;
             }
         }
         sql += opts.newest_first
-                   ? " ORDER BY sort_key DESC, record_id ASC"
-                   : " ORDER BY sort_key ASC, record_id ASC";
+                   ? " ORDER BY r.sort_key DESC, r.record_id DESC"
+                   : " ORDER BY r.sort_key ASC, r.record_id ASC";
         if (opts.limit != 0)
             sql += " LIMIT " + push_int(static_cast<std::int64_t>(opts.limit));
         if (opts.offset != 0)
@@ -1049,7 +1300,7 @@ private:
                 if (auto e = stmt.bind_int64(idx, int_binds[ii++]))
                     return e;
             } else {
-                if (auto e = stmt.bind_text(idx, text_binds[ti++]))
+                if (auto e = stmt.bind_text_static(idx, text_binds[ti++]))
                     return e;
             }
         }
@@ -1058,7 +1309,9 @@ private:
 
     OpenOptions opts_;
     std::shared_ptr<PayloadCodec> codec_;
+    // Declaration order matters: `stmts_` MUST destroy before `conn_` closes.
     sqlite::Connection conn_;
+    StatementCache stmts_{};
     std::uint32_t schema_version_ = 0;
     mutable std::mutex mutex_;
     FaultPoint fault_ = FaultPoint::None;
@@ -1080,6 +1333,7 @@ std::unique_ptr<RecordStore> open_sqlite_store(const OpenOptions& opts,
         .busy_timeout_ms = opts.busy_timeout_ms,
         .page_size = opts.page_size,
         .cache_size_kib = opts.cache_size_kib,
+        .mmap_size_bytes = opts.mmap_size_bytes,
         .foreign_keys = opts.foreign_keys,
     };
     auto conn = sqlite::Connection::open(conn_opts, err);
@@ -1091,7 +1345,11 @@ std::unique_ptr<RecordStore> open_sqlite_store(const OpenOptions& opts,
     if (err)
         return nullptr;
 
-    return std::make_unique<SqliteStore>(opts, std::move(codec), std::move(conn), version);
+    auto store = std::make_unique<SqliteStore>(opts, std::move(codec), std::move(conn), version);
+    err = store->init_statements();
+    if (err)
+        return nullptr;
+    return store;
 }
 
 } // namespace pm::database::detail

@@ -47,6 +47,14 @@ const char* json_storage_mode_name(JsonStorageMode mode) noexcept {
     return "unknown";
 }
 
+const char* payload_layout_name(PayloadLayout layout) noexcept {
+    switch (layout) {
+    case PayloadLayout::Inline: return "inline";
+    case PayloadLayout::SplitTable: return "split";
+    }
+    return "unknown";
+}
+
 const char* record_action_name(RecordAction action) noexcept {
     switch (action) {
     case RecordAction::Upsert: return "upsert";

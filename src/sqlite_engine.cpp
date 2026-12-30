@@ -111,6 +111,11 @@ Connection Connection::open(const ConnectionOptions& opts, Error& err) {
             return {};
         }
     }
+    if (opts.mmap_size_bytes > 0 && !in_memory) {
+        (void)conn.exec("PRAGMA mmap_size = " + std::to_string(opts.mmap_size_bytes) + ";");
+    } else if (!in_memory) {
+        (void)conn.exec("PRAGMA mmap_size = 0;");
+    }
     (void)conn.exec("PRAGMA temp_store = MEMORY;");
     return conn;
 }
@@ -217,6 +222,22 @@ Statement Statement::prepare(const Connection& conn, std::string_view sql, Error
     return Statement(conn.raw(), raw);
 }
 
+Statement Statement::prepare_persistent(const Connection& conn, std::string_view sql, Error& err) {
+    err = Error::ok();
+    if (!conn.valid()) {
+        err = Error::make(ErrorCode::InvalidArgument, "sqlite connection is closed");
+        return {};
+    }
+    sqlite3_stmt* raw = nullptr;
+    const int rc = sqlite3_prepare_v3(
+        conn.raw(), sql.data(), static_cast<int>(sql.size()), SQLITE_PREPARE_PERSISTENT, &raw, nullptr);
+    if (rc != SQLITE_OK) {
+        err = map_sqlite_error(conn.raw(), rc, "sqlite3_prepare_v3");
+        return {};
+    }
+    return Statement(conn.raw(), raw);
+}
+
 Error Statement::reset() const {
     if (!stmt_)
         return Error::make(ErrorCode::InvalidArgument, "statement is closed");
@@ -256,6 +277,22 @@ Error Statement::bind_blob(int index, std::span<const std::uint8_t> value) const
     return rc == SQLITE_OK ? Error::ok() : map_sqlite_error(db_, rc, "sqlite3_bind_blob");
 }
 
+Error Statement::bind_text_static(int index, std::string_view value) const {
+    if (value.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+        return Error::make(ErrorCode::PayloadTooLarge, "text binding exceeds SQLite int length");
+    const char* ptr = value.empty() ? "" : value.data();
+    const int rc = sqlite3_bind_text(stmt_, index, ptr, static_cast<int>(value.size()), SQLITE_STATIC);
+    return rc == SQLITE_OK ? Error::ok() : map_sqlite_error(db_, rc, "sqlite3_bind_text(static)");
+}
+
+Error Statement::bind_blob_static(int index, std::span<const std::uint8_t> value) const {
+    if (value.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+        return Error::make(ErrorCode::PayloadTooLarge, "blob binding exceeds SQLite int length");
+    const void* ptr = value.empty() ? static_cast<const void*>("") : static_cast<const void*>(value.data());
+    const int rc = sqlite3_bind_blob(stmt_, index, ptr, static_cast<int>(value.size()), SQLITE_STATIC);
+    return rc == SQLITE_OK ? Error::ok() : map_sqlite_error(db_, rc, "sqlite3_bind_blob(static)");
+}
+
 bool Statement::step(Error& err) const {
     err = Error::ok();
     const int rc = sqlite3_step(stmt_);
@@ -280,20 +317,96 @@ std::int64_t Statement::column_int64(int col) const {
 }
 
 std::string Statement::column_text(int col) const {
+    const auto sv = column_text_view(col);
+    return std::string(sv.data(), sv.size());
+}
+
+std::vector<std::uint8_t> Statement::column_blob(int col) const {
+    const auto view = column_blob_view(col);
+    return std::vector<std::uint8_t>(view.begin(), view.end());
+}
+
+std::string_view Statement::column_text_view(int col) const {
     const unsigned char* text = sqlite3_column_text(stmt_, col);
     const int bytes = sqlite3_column_bytes(stmt_, col);
     if (!text || bytes <= 0)
         return {};
-    return std::string(reinterpret_cast<const char*>(text), static_cast<std::size_t>(bytes));
+    return std::string_view(reinterpret_cast<const char*>(text), static_cast<std::size_t>(bytes));
 }
 
-std::vector<std::uint8_t> Statement::column_blob(int col) const {
+std::span<const std::uint8_t> Statement::column_blob_view(int col) const {
     const void* data = sqlite3_column_blob(stmt_, col);
     const int bytes = sqlite3_column_bytes(stmt_, col);
     if (!data || bytes <= 0)
         return {};
-    const auto* ptr = static_cast<const std::uint8_t*>(data);
-    return std::vector<std::uint8_t>(ptr, ptr + static_cast<std::size_t>(bytes));
+    return std::span<const std::uint8_t>(static_cast<const std::uint8_t*>(data), static_cast<std::size_t>(bytes));
+}
+
+BlobHandle::~BlobHandle() {
+    if (blob_) {
+        sqlite3_blob_close(blob_);
+        blob_ = nullptr;
+    }
+}
+
+BlobHandle::BlobHandle(BlobHandle&& other) noexcept
+    : db_(std::exchange(other.db_, nullptr)),
+      blob_(std::exchange(other.blob_, nullptr)) {}
+
+BlobHandle& BlobHandle::operator=(BlobHandle&& other) noexcept {
+    if (this != &other) {
+        if (blob_)
+            sqlite3_blob_close(blob_);
+        db_ = std::exchange(other.db_, nullptr);
+        blob_ = std::exchange(other.blob_, nullptr);
+    }
+    return *this;
+}
+
+BlobHandle BlobHandle::open_readonly(const Connection& conn,
+                                     const char* table,
+                                     const char* column,
+                                     std::int64_t rowid,
+                                     Error& err) {
+    err = Error::ok();
+    if (!conn.valid()) {
+        err = Error::make(ErrorCode::InvalidArgument, "sqlite connection is closed");
+        return {};
+    }
+    sqlite3_blob* raw = nullptr;
+    const int rc = sqlite3_blob_open(conn.raw(), "main", table, column, static_cast<sqlite3_int64>(rowid), 0, &raw);
+    if (rc != SQLITE_OK) {
+        err = map_sqlite_error(conn.raw(), rc, "sqlite3_blob_open");
+        return {};
+    }
+    return BlobHandle(conn.raw(), raw);
+}
+
+std::size_t BlobHandle::size() const noexcept {
+    if (!blob_)
+        return 0;
+    const int n = sqlite3_blob_bytes(blob_);
+    return n > 0 ? static_cast<std::size_t>(n) : 0;
+}
+
+Error BlobHandle::read(std::size_t offset, std::span<std::uint8_t> dst) const {
+    if (!blob_)
+        return Error::make(ErrorCode::InvalidArgument, "blob handle is closed");
+    if (dst.empty())
+        return Error::ok();
+    if (offset > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
+        dst.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        return Error::make(ErrorCode::InvalidArgument, "blob read offset/length exceeds SQLite int range");
+    }
+    const int rc = sqlite3_blob_read(blob_, dst.data(), static_cast<int>(dst.size()), static_cast<int>(offset));
+    return rc == SQLITE_OK ? Error::ok() : map_sqlite_error(db_, rc, "sqlite3_blob_read");
+}
+
+Error BlobHandle::reopen(std::int64_t rowid) const {
+    if (!blob_)
+        return Error::make(ErrorCode::InvalidArgument, "blob handle is closed");
+    const int rc = sqlite3_blob_reopen(blob_, static_cast<sqlite3_int64>(rowid));
+    return rc == SQLITE_OK ? Error::ok() : map_sqlite_error(db_, rc, "sqlite3_blob_reopen");
 }
 
 Transaction::~Transaction() {
@@ -382,7 +495,7 @@ Error run_migrations(const Connection& conn,
             return Error::make(ErrorCode::MigrationFailed, err.message);
         if (auto e = ins.bind_int64(1, static_cast<std::int64_t>(m.version)))
             return Error::make(ErrorCode::MigrationFailed, e.message);
-        if (auto e = ins.bind_text(2, m.name))
+        if (auto e = ins.bind_text_static(2, m.name))
             return Error::make(ErrorCode::MigrationFailed, e.message);
         (void)ins.step(err);
         if (err)

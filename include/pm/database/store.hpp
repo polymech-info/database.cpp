@@ -30,6 +30,11 @@ public:
                              std::span<const std::uint8_t> payload,
                              RecordMeta& out) = 0;
 
+    /// Atomic multi-record write inside one backend transaction (eliminates
+    /// per-record WAL commit overhead during imports and multi-record turns).
+    virtual Error put_batch(std::span<const BatchPutItem> items,
+                            std::vector<RecordMeta>& out) = 0;
+
     /// Atomic tombstone write + optional sync outbox enqueue in one transaction.
     virtual Error delete_record(const DeleteOptions& opts, RecordMeta& out) = 0;
 
@@ -39,6 +44,18 @@ public:
                              std::string_view record_id,
                              bool include_payload,
                              Record& out) = 0;
+
+    /**
+     * Read a byte slice directly from a plaintext stored payload without
+     * hydrating the entire multi-MiB blob (uses `sqlite3_blob_open` on SQLite).
+     * Fails closed on encrypted or JSONB-encoded records.
+     */
+    virtual Error read_payload_slice(std::string_view account_id,
+                                     std::string_view vault_id,
+                                     std::string_view record_id,
+                                     std::uint64_t offset,
+                                     std::span<std::uint8_t> dst,
+                                     std::size_t& bytes_read_out) = 0;
 
     /// Query records; metadata-only by default (`opts.include_payload == false`).
     virtual Error query_records(const QueryOptions& opts,

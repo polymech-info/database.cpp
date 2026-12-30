@@ -1,2 +1,94 @@
-# Polymech Database Layer
+# Polymech Database Layer (`pm-database`)
 
+Portable C++20 record, sync-replica, and benchmark library with a standalone CLI (`pm-database`).
+
+- **SQLite is a backend** (`BackendKind::Sqlite`, default) behind `pm::database::RecordStore`, not a leaked public API. `BackendKind::Memory` implements the same contract for differential testing; future backends (e.g. PostgreSQL) sit behind the same boundary.
+- **Encryption is optional**: plaintext / local-only records work out of the box with `PassThroughCodec` and zero crypto dependencies. Callers that want user-key encryption inject a `pm::database::PayloadCodec` (wired to `pm-encryption-lib` via `VaultPayloadCodec`); encrypted records fail closed when opened without an encrypting codec or with the wrong key.
+- **Per-record encryption boundary**: SQLite does not have write-transform hooks (`sqlite3_update_hook` is notification-only, and page-level VFS encryption cannot sync individual records zero-knowledge). `RecordStore` calls `PayloadCodec::seal()` / `open()` per record at the store boundary, so one AEAD seal covers both local storage and E2EE sync outbox payloads while allowing plaintext and encrypted collections to coexist in one database.
+- **Fail-fast & large JSON stress testing**: strict UTF-8 JSON checks, configurable size limits, atomic write+outbox and pull-page+cursor transactions, tombstone non-resurrection, account isolation, fault-injection hooks, `EXPLAIN QUERY PLAN`, and a 5-way `bench` subcommand comparing flat JSON files on disk vs. naive SQLite vs. tuned SQLite (`text` / `jsonb` / `nosync`) and `sqlite3_blob_open` slicing.
+
+`operator bool` on `pm::database::Error` is **true on failure**, so `if (auto err = store->put_record(...)) return err;` reads directly.
+
+## Low-level SQLite design & measured numbers
+
+Schema v2 separates compact metadata (`records`) from large payloads (`record_payloads`, `PayloadLayout::SplitTable` default), caches hot statements with `sqlite3_prepare_v3(..., SQLITE_PREPARE_PERSISTENT)`, uses `SQLITE_STATIC` zero-copy binds and non-owning `column_*_view()` reads, defaults to `16 KiB` pages + `32 MiB` page cache + `64 MiB` `mmap`, aligns descending `ORDER BY r.sort_key DESC, r.record_id DESC` with `(…, sort_key, record_id)` indexes to avoid `TEMP B-TREE` sorts, and exposes `put_batch()` and `read_payload_slice()` (`sqlite3_blob_open`).
+
+Measured on Windows NTFS (MSVC Release/Dev `/W4`, SQLite 3.51.3):
+
+- **Large JSON workload (`200` records, `8 × 2 MiB` bulky JSON + `192 × 8 KiB` turns = `17.5 MiB` raw; standalone `nlohmann::json::accept()` CPU cost = `126 ms`):**
+  - `flat-files`: write `232.6 ms` (`75.2 MiB/s`), tail-20 full `18.38 ms`, payload JSON scan `221.5 ms`, 4 KiB seek+read `0.053 ms`, disk `17.5 MiB`
+  - `sqlite-naive-per-row` (4 KiB pages, no mmap, inline blob, per-row commit, `strict_json=true`, with outbox): write `394.0 ms` (`44.4 MiB/s`), tail-20 full `2.87 ms`, summary query `0.46 ms`, payload scan `30.2 ms`, 4 KiB slice `0.090 ms`, disk `35.3 MiB`
+  - `sqlite-tuned-text` (16 KiB pages, 64 MiB mmap, split payload table, `put_batch`, persistent stmts, with outbox): write `152.8 ms` (`114.4 MiB/s`), tail-20 full `1.93 ms`, summary query `0.33 ms`, payload scan `19.1 ms`, 4 KiB slice `0.039 ms` (vs `1.66 ms` full get), disk `36.8 MiB`
+  - `sqlite-tuned-text-nosync` (same without `outbox.wire_payload` duplication): write `74.0 ms` (`236.4 MiB/s`), tail-20 full `1.53 ms`, summary query `0.29 ms`, 4 KiB slice `0.035 ms`, disk `17.8 MiB`
+  - `sqlite-tuned-jsonb` (with outbox): write `183.1 ms` (`95.5 MiB/s`), tail-20 full `2.97 ms`, payload scan `8.1 ms`, full get `2.71 ms` (`sqlite3_blob_open` unavailable), disk `36.6 MiB`
+- **Small-turn workload (`1,000 × 4 KiB` turns = `3.8 MiB` raw on NTFS):**
+  - `flat-files`: write `1,428.4 ms` (`2.67 MiB/s`), payload scan `111.9 ms`
+  - `sqlite-naive-per-row`: write `261.9 ms` (`14.6 MiB/s`), payload scan `7.2 ms`
+  - `sqlite-tuned-text`: write `24.6 ms` (`155.2 MiB/s`), payload scan `4.8 ms`
+  - `sqlite-tuned-text-nosync`: write `15.2 ms` (`250.5 MiB/s`)
+  - `sqlite-tuned-jsonb`: write `32.4 ms` (`117.7 MiB/s`), payload scan `1.56 ms`
+
+### Known trade-offs & concurrency notes
+
+- **Plain UTF-8 JSON text + small `summary_json` is the default** over JSONB: `summary_json` queries run in `~0.3 ms` without JSONB's `+20%` write overhead, `+63%` full-read reconversion cost, or loss of `sqlite3_blob_open` slicing.
+- **Outbox write amplification (`2×` write latency & disk while pending)**: `outbox.wire_payload` currently duplicates large payloads on write. Future optimization: reference `record_payloads` until overwritten before ack, or spill oversized blobs to VFS.
+- **No internal SQLite commit queue**: even in WAL mode, SQLite is strictly single-writer per database file. Multiple connections contend via `busy_timeout` polling backoff (not FIFO), and sharing one mutexed connection serializes readers behind writers. For high-frequency multi-source in-process writes on the same table, add a bounded MPSC group-commit `WriteQueue` (`max_ops` + `max_bytes` backpressure) draining into `put_batch()`, pair it with separate `SQLITE_OPEN_READONLY` reader connection(s) so WAL readers never block on writes, and set `PRAGMA journal_size_limit` to bound post-checkpoint `-wal` size.
+
+## Build and test
+
+From `packages/database.cpp`:
+
+```text
+npm run configure
+npm run build:cpp
+npm test
+```
+
+From the repo root:
+
+```text
+npm run configure:database
+npm run build:cpp:database
+npm run test:pm-database
+```
+
+By default CMake fetches the pinned SQLite amalgamation (3.51.3). To build offline against a local amalgamation directory containing `sqlite3.c` and `sqlite3.h`, pass `-DPM_DATABASE_SQLITE_DIR=<path>`.
+
+Set `PM_DATABASE_CLI` to point `npm test` at another binary.
+
+## CLI
+
+JSON on stdout: exit `0` ok, `1` operation/protocol failure, `2` usage error.
+
+```text
+pm-database capabilities
+pm-database --db local.db init
+pm-database --db local.db put --account a --vault v1 --collection turn --id t1 --op-id op1 --data '{"role":"user","text":"hi"}'
+pm-database --db local.db get --account a --vault v1 --id t1 --include-payload
+pm-database --db local.db query --account a --vault v1 --collection turn --limit 20 --newest-first --explain
+pm-database --db local.db outbox --account a --vault v1
+pm-database --db local.db ack --account a --vault v1 --op-id op1 --server-rev 1
+pm-database --db local.db delete --account a --vault v1 --id t1 --op-id del1 --base-rev 1
+pm-database selftest
+pm-database bench --mode compare --sessions 4 --turns-per-session 50 --large-kib 2048 --large-every 25
+```
+
+## Integration
+
+The host links the static library. It does not spawn `pm-database` and it does not compile `cli/`.
+
+```cmake
+if(NOT TARGET pm-database-lib)
+  add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/packages/database.cpp
+                   ${CMAKE_CURRENT_BINARY_DIR}/pm-database-lib EXCLUDE_FROM_ALL)
+endif()
+target_link_libraries(${HOST_TARGET} PRIVATE pm-database-lib)
+```
+
+Put that inside the feature flag that owns the caller. Link every host target that calls the library. The second target must see `if(NOT TARGET pm-database-lib)`.
+
+The host includes `pm/database/store.hpp` (and optionally `pm/database/sqlite_engine.hpp` for custom SQLite schema modules), passes explicit paths and an optional `PayloadCodec`, and maps `Error` onto its own status codes.
+
+`npm run build:cpp:database` and `npm run test:pm-database` from the repo root exercise this package without building tanit.
+
+Not linked yet into `pm-database-lib`: `pm-encryption-lib`, `pm-vfs-lib`, `packages/llm.cpp`, Android JNI, or PostgreSQL.
