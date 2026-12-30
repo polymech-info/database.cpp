@@ -9,6 +9,7 @@ endif()
 
 option(PM_DATABASE_BACKEND_SQLITE "Compile the default SQLite backend" ON)
 option(PM_DATABASE_BACKEND_MEMORY "Compile the in-memory reference/test backend" ON)
+option(PM_DATABASE_BACKEND_POSTGRES "Compile the PostgreSQL sync-server store when libpq is available" ON)
 set(PM_DATABASE_SQLITE_DIR "" CACHE PATH
   "Optional local directory containing sqlite3.c and sqlite3.h (skips FetchContent download)")
 
@@ -61,11 +62,31 @@ if(PM_DATABASE_BACKEND_SQLITE)
   endif()
 endif()
 
+set(_PM_POSTGRES_FOUND OFF)
+if(PM_DATABASE_BACKEND_POSTGRES AND NOT ANDROID)
+  if(WIN32 AND NOT DEFINED PostgreSQL_ROOT)
+    foreach(_pg_ver 18 17 16 15)
+      if(EXISTS "C:/Program Files/PostgreSQL/${_pg_ver}/include/libpq-fe.h")
+        set(PostgreSQL_ROOT "C:/Program Files/PostgreSQL/${_pg_ver}")
+        break()
+      endif()
+    endforeach()
+  endif()
+  find_package(PostgreSQL QUIET)
+  if(PostgreSQL_FOUND)
+    set(_PM_POSTGRES_FOUND ON)
+    message(STATUS "pm-database: PostgreSQL libpq found (${PostgreSQL_VERSION_STRING}) -> enabling PgSyncStore")
+  else()
+    message(STATUS "pm-database: PostgreSQL libpq not found -> building without PgSyncStore")
+  endif()
+endif()
+
 set(PM_DATABASE_LIB_SOURCES
   src/error.cpp
   src/codec.cpp
   src/store.cpp
-  src/write_queue.cpp)
+  src/write_queue.cpp
+  src/sync_driver.cpp)
 
 if(PM_DATABASE_BACKEND_MEMORY)
   list(APPEND PM_DATABASE_LIB_SOURCES src/memory_backend.cpp)
@@ -75,6 +96,10 @@ if(PM_DATABASE_BACKEND_SQLITE)
   list(APPEND PM_DATABASE_LIB_SOURCES
     src/sqlite_engine.cpp
     src/sqlite_backend.cpp)
+endif()
+
+if(_PM_POSTGRES_FOUND)
+  list(APPEND PM_DATABASE_LIB_SOURCES src/pg_sync_store.cpp)
 endif()
 
 add_library(pm-database-lib STATIC ${PM_DATABASE_LIB_SOURCES})
@@ -95,6 +120,13 @@ if(PM_DATABASE_BACKEND_MEMORY)
   target_compile_definitions(pm-database-lib PUBLIC PM_DATABASE_HAS_MEMORY=1)
 else()
   target_compile_definitions(pm-database-lib PUBLIC PM_DATABASE_HAS_MEMORY=0)
+endif()
+
+if(_PM_POSTGRES_FOUND)
+  target_compile_definitions(pm-database-lib PUBLIC PM_DATABASE_HAS_POSTGRES=1)
+  target_link_libraries(pm-database-lib PRIVATE PostgreSQL::PostgreSQL)
+else()
+  target_compile_definitions(pm-database-lib PUBLIC PM_DATABASE_HAS_POSTGRES=0)
 endif()
 
 if(NOT CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
@@ -128,11 +160,16 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     cli/main.cpp
     cli/selftest.cpp
     cli/bench.cpp
-    cli/queue_bench.cpp)
+    cli/queue_bench.cpp
+    cli/sync_http.cpp
+    cli/pg_commands.cpp)
   target_link_libraries(pm-database PRIVATE
     pm-database-lib
     CLI11::CLI11
     nlohmann_json::nlohmann_json)
+  if(WIN32)
+    target_link_libraries(pm-database PRIVATE ws2_32)
+  endif()
   target_compile_features(pm-database PRIVATE cxx_std_20)
   if(MSVC)
     target_compile_definitions(pm-database PRIVATE

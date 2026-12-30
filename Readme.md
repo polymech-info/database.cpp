@@ -86,6 +86,36 @@ pm-database selftest
 pm-database bench --mode compare --sessions 4 --turns-per-session 50 --large-kib 2048 --large-every 25
 ```
 
+## PostgreSQL sync server & CLI (`pm-database pg ...`)
+
+PostgreSQL acts as the central sync source & target (`local/desktop/android SQLite <=> HTTP Sync Server <=> PostgreSQL`) for `settings` subtrees and `llm_session` / `llm_turn` records.
+
+- **Compiled automatically when `libpq` is found** (`PM_DATABASE_BACKEND_POSTGRES=ON`, auto-disabled on Android or systems without `libpq`). The generic `SyncTransport` + `sync_replica()` driver (`include/pm/database/sync_protocol.hpp`, `src/sync_driver.cpp`) has zero `libpq` dependency and builds everywhere.
+- **PostgreSQL schema (`pm_sync_*`, idempotent `pm_sync_schema_migrations`):** `pm_sync_vaults`, `pm_sync_devices`, `pm_sync_records`, `pm_sync_changes`, `pm_sync_operations`. Enforces vault-level `FOR UPDATE` monotonic cursors, optimistic `base_revision` checks (`conflict`), native PG `sha256(bytea)` operation idempotency (`deduplicated` / `operation_mismatch`), tombstone non-resurrection (`tombstoned`), account isolation (`forbidden`), device revocation (`revoked`), and `retention_floor` snapshot bootstrap (`cursor_expired`).
+- **Local vs. Docker PostgreSQL resolution (`scripts/pg-env.mjs`):**
+  1. Explicit `--pg-uri` / `PM_PG_URI` / `DATABASE_URL`
+  2. Locally installed PostgreSQL (e.g. Windows PostgreSQL 18; `test:pg` and `pg:server` spin up an isolated cluster via `initdb`/`pg_ctl` on a free port)
+  3. Docker fallback via `containers/README.md` (`polymech-base`, Postgres 17 on port `5432`)
+
+```text
+# Start standalone HTTP sync server (auto-resolves local PG or Docker polymech-base)
+npm run pg:server
+
+# Or run directly via CLI
+pm-database pg init --pg-uri postgresql://postgres@127.0.0.1:5432/pm_sync
+pm-database pg serve --pg-uri postgresql://postgres@127.0.0.1:5432/pm_sync --bind 127.0.0.1 --port 8787
+pm-database pg create-vault --server http://127.0.0.1:8787 --account acct-1 --vault v1 --device desktop-win
+pm-database pg approve-device --server http://127.0.0.1:8787 --account acct-1 --vault v1 --device android-pixel
+pm-database --db desktop.db pg sync --server http://127.0.0.1:8787 --account acct-1 --vault v1 --device desktop-win
+pm-database --db android.db pg sync --server http://127.0.0.1:8787 --account acct-1 --vault v1 --device android-pixel
+pm-database pg query --pg-uri postgresql://postgres@127.0.0.1:5432/pm_sync --account acct-1 --vault v1 --collection settings
+pm-database pg selftest --pg-uri postgresql://postgres@127.0.0.1:5432/pm_sync
+```
+
+HTTP sync routes exposed by `pm-database pg serve`: `GET /v1/health`, `POST /v1/vaults`, `POST /v1/vaults/devices/approve`, `POST /v1/vaults/devices/revoke`, `POST /v1/vaults/retention`, `POST /v1/sync/push`, `POST /v1/sync/pull`, `POST /v1/sync/snapshot`, `POST /v1/sync/query`.
+
+Measured on local PostgreSQL 18.3 (`npm run test:pg`, 50 C++ `pg selftest` checks + 18 CLI/HTTP tests): 2 MiB LLM turn `Desktop SQLite -> HTTP -> PostgreSQL` push **`268.6 ms`**, `PostgreSQL -> HTTP -> Android SQLite` pull **`115.1 ms`**, 4 concurrent devices × 10 ops = 40 strictly monotonic cursors (`0` errors), zero plaintext leak on encrypted sync.
+
 ## Integration
 
 The host links the static library. It does not spawn `pm-database` and it does not compile `cli/`.

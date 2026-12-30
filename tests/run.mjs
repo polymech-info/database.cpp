@@ -10,6 +10,7 @@ const files = [
   'test-crypto-optin.mjs',
   'test-large-json.mjs',
   'test-queue.mjs',
+  'test-pg.mjs',
 ];
 
 let failed = 0;

@@ -305,6 +305,9 @@ int main(int argc, char** argv) {
     bool qbench_no_large = false;
     cmd_qbench->add_flag("--no-large", qbench_no_large, "Disable 2 MiB payload in mix");
 
+    int pg_exit_code = 0;
+    CLI::App* cmd_pg = pm::database::cli::register_pg_commands(app, db_path, test_key, pg_exit_code);
+
     try {
         app.parse(argc, argv);
     } catch (const CLI::ParseError& e) {
@@ -312,6 +315,10 @@ int main(int argc, char** argv) {
             return app.exit(e);
         std::cout << json{{"ok", false}, {"code", "usage"}, {"error", e.what()}}.dump() << "\n";
         return 2;
+    }
+
+    if (cmd_pg && *cmd_pg) {
+        return pg_exit_code;
     }
 
     if (*cmd_caps) {
@@ -322,11 +329,15 @@ int main(int argc, char** argv) {
 #if PM_DATABASE_HAS_MEMORY
         backends.push_back("memory");
 #endif
+#if PM_DATABASE_HAS_POSTGRES
+        backends.push_back("postgres");
+#endif
         json out = {
             {"ok", true},
             {"schema", "pm.database.capabilities.v1"},
             {"default_backend", "sqlite"},
             {"backends", backends},
+            {"postgres_sync_server", static_cast<bool>(PM_DATABASE_HAS_POSTGRES)},
             {"encryption_optional", true},
             {"linked_crypto_libs", json::array()},
 #if PM_DATABASE_HAS_SQLITE

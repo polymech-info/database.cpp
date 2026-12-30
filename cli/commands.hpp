@@ -4,6 +4,10 @@
 #include <filesystem>
 #include <string>
 
+namespace CLI {
+class App;
+}
+
 namespace pm::database::cli {
 
 struct BenchConfig {
@@ -32,5 +36,9 @@ int run_selftest(const std::filesystem::path& scratch_dir);
 int run_bench(const BenchConfig& cfg);
 int run_queue_selftest(const std::string& scratch_override);
 int run_queue_bench(const QueueBenchConfig& cfg);
+CLI::App* register_pg_commands(CLI::App& app,
+                               const std::string& db_path,
+                               const std::string& test_key,
+                               int& exit_code_out);
 
 } // namespace pm::database::cli

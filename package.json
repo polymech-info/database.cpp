@@ -15,6 +15,8 @@
     "test:sync": "node tests/test-sync.mjs",
     "test:crypto": "node tests/test-crypto-optin.mjs",
     "test:bench": "node tests/test-large-json.mjs",
+    "test:pg": "node tests/test-pg.mjs",
+    "pg:server": "node scripts/pg-server.mjs",
     "test:build": "npm run build:cpp && npm test"
   }
 }
