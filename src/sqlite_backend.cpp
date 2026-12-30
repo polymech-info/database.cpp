@@ -15,7 +15,7 @@ std::int64_t now_unix_ms() {
     return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
 }
 
-constexpr std::array<sqlite::Migration, 2> k_schema_migrations = {{
+constexpr std::array<sqlite::Migration, 3> k_schema_migrations = {{
     {
         1,
         "initial_records_outbox_cursors",
@@ -93,6 +93,16 @@ constexpr std::array<sqlite::Migration, 2> k_schema_migrations = {{
         );
         )SQL",
     },
+    {
+        3,
+        "outbox_copy_on_overwrite_refs",
+        R"SQL(
+        ALTER TABLE outbox ADD COLUMN payload_inline INTEGER NOT NULL DEFAULT 1;
+        CREATE INDEX IF NOT EXISTS idx_outbox_scope_record_ref
+            ON outbox (account_id, vault_id, record_id)
+            WHERE payload_inline = 0;
+        )SQL",
+    },
 }};
 
 struct ExistingRecordState {
@@ -116,6 +126,7 @@ struct StatementCache {
     sqlite::Statement upsert_payload_split_raw;
     sqlite::Statement upsert_payload_split_jsonb;
     sqlite::Statement delete_payload_split;
+    sqlite::Statement detach_outbox_refs;
     sqlite::Statement insert_outbox;
     sqlite::Statement get_meta;
     sqlite::Statement get_full_inline;
@@ -221,11 +232,29 @@ public:
                           "DELETE FROM record_payloads WHERE account_id=?1 AND vault_id=?2 AND record_id=?3;"))
             return e;
 
+        if (auto e = prep(stmts_.detach_outbox_refs,
+                          "UPDATE outbox "
+                          "SET wire_payload = COALESCE(("
+                          "      SELECT CASE WHEN r.payload_is_jsonb = 1"
+                          "                  THEN CAST(json(COALESCE(p.payload, r.payload)) AS BLOB)"
+                          "                  ELSE COALESCE(p.payload, r.payload, X'') END"
+                          "      FROM records r"
+                          "      LEFT JOIN record_payloads p"
+                          "        ON p.account_id = r.account_id AND p.vault_id = r.vault_id AND p.record_id = r.record_id"
+                          "      WHERE r.account_id = outbox.account_id"
+                          "        AND r.vault_id   = outbox.vault_id"
+                          "        AND r.record_id  = outbox.record_id"
+                          "    ), X''),"
+                          "    payload_inline = 1 "
+                          "WHERE account_id=?1 AND vault_id=?2 AND record_id=?3 AND payload_inline = 0;"))
+            return e;
+
         if (auto e = prep(stmts_.insert_outbox,
                           "INSERT INTO outbox("
                           "  account_id, vault_id, operation_id, record_id, collection,"
-                          "  base_revision, local_revision, key_epoch, action, encoding, wire_payload, created_ms"
-                          ") VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12);"))
+                          "  base_revision, local_revision, key_epoch, action, encoding,"
+                          "  wire_payload, payload_inline, created_ms"
+                          ") VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13);"))
             return e;
 
         if (auto e = prep(stmts_.get_meta,
@@ -475,6 +504,9 @@ public:
                 return e;
         }
 
+        if (auto e = detach_pending_outbox_refs(opts.account_id, opts.vault_id, opts.record_id))
+            return e;
+
         auto stmt = sqlite::Statement::prepare(
             conn_,
             "UPDATE records SET "
@@ -513,7 +545,7 @@ public:
         if (opts.queue_sync) {
             if (auto e = insert_outbox(opts.account_id, opts.vault_id, op_id, opts.record_id,
                                        opts.collection, base_rev, next_local_rev, opts.key_epoch,
-                                       RecordAction::Tombstone, enc, wire, ts)) {
+                                       RecordAction::Tombstone, enc, wire, /*payload_inline=*/true, ts)) {
                 return e;
             }
         }
@@ -650,15 +682,24 @@ public:
         out.clear();
         std::lock_guard lock(mutex_);
         Error err;
+        const char* base_sql =
+            "SELECT o.seq, o.account_id, o.vault_id, o.operation_id, o.record_id, o.collection,"
+            "       o.base_revision, o.local_revision, o.key_epoch, o.action, o.encoding,"
+            "       CASE WHEN o.payload_inline = 1 THEN o.wire_payload"
+            "            WHEN r.payload_is_jsonb = 1 THEN CAST(json(COALESCE(p.payload, r.payload)) AS BLOB)"
+            "            ELSE COALESCE(p.payload, r.payload, X'') END,"
+            "       o.attempts, o.created_ms "
+            "FROM outbox o "
+            "LEFT JOIN records r "
+            "  ON o.payload_inline = 0"
+            " AND r.account_id = o.account_id AND r.vault_id = o.vault_id AND r.record_id = o.record_id "
+            "LEFT JOIN record_payloads p "
+            "  ON o.payload_inline = 0"
+            " AND p.account_id = o.account_id AND p.vault_id = o.vault_id AND p.record_id = o.record_id "
+            "WHERE o.account_id=?1 AND o.vault_id=?2 ORDER BY o.seq ASC";
         const std::string sql = limit == 0
-            ? "SELECT seq, account_id, vault_id, operation_id, record_id, collection,"
-              "       base_revision, local_revision, key_epoch, action, encoding,"
-              "       wire_payload, attempts, created_ms "
-              "FROM outbox WHERE account_id=?1 AND vault_id=?2 ORDER BY seq ASC;"
-            : "SELECT seq, account_id, vault_id, operation_id, record_id, collection,"
-              "       base_revision, local_revision, key_epoch, action, encoding,"
-              "       wire_payload, attempts, created_ms "
-              "FROM outbox WHERE account_id=?1 AND vault_id=?2 ORDER BY seq ASC LIMIT ?3;";
+            ? std::string(base_sql) + ";"
+            : std::string(base_sql) + " LIMIT ?3;";
 
         auto stmt = sqlite::Statement::prepare(conn_, sql, err);
         if (err)
@@ -824,6 +865,11 @@ public:
             const std::uint64_t next_local_rev = cur.exists ? (cur.local_revision + 1) : 1;
             const std::uint64_t base_rev = ch.server_revision > 0 ? ch.server_revision - 1 : 0;
             const std::int64_t created_ms = cur.exists ? cur.created_ms : ch.updated_ms;
+
+            if (cur.exists) {
+                if (auto e = detach_pending_outbox_refs(ch.account_id, ch.vault_id, ch.record_id))
+                    return e;
+            }
 
             if (auto e = write_record_row(ch.account_id, ch.vault_id, ch.record_id, ch.collection,
                                           ch.parent_id, ch.sort_key, next_local_rev, ch.server_revision,
@@ -1031,6 +1077,11 @@ private:
                                     (opts_.json_mode == JsonStorageMode::Jsonb) &&
                                     sqlite::Connection::supports_jsonb();
 
+        if (cur.exists) {
+            if (auto e = detach_pending_outbox_refs(opts.account_id, opts.vault_id, opts.record_id))
+                return e;
+        }
+
         if (auto e = write_record_row(opts.account_id, opts.vault_id, opts.record_id, opts.collection,
                                       opts.parent_id, opts.sort_key, next_local_rev, cur.server_revision,
                                       base_rev, opts.key_epoch, RecordAction::Upsert, enc,
@@ -1042,7 +1093,7 @@ private:
         if (opts.queue_sync) {
             if (auto e = insert_outbox(opts.account_id, opts.vault_id, op_id, opts.record_id,
                                        opts.collection, base_rev, next_local_rev, opts.key_epoch,
-                                       RecordAction::Upsert, enc, wire_span, ts)) {
+                                       RecordAction::Upsert, enc, {}, /*payload_inline=*/false, ts)) {
                 return e;
             }
             if (fault_ == FaultPoint::AfterOutboxInsert) {
@@ -1204,6 +1255,18 @@ private:
         return err;
     }
 
+    Error detach_pending_outbox_refs(std::string_view account_id,
+                                     std::string_view vault_id,
+                                     std::string_view record_id) const {
+        sqlite::StatementResetGuard guard(stmts_.detach_outbox_refs);
+        (void)stmts_.detach_outbox_refs.bind_text_static(1, account_id);
+        (void)stmts_.detach_outbox_refs.bind_text_static(2, vault_id);
+        (void)stmts_.detach_outbox_refs.bind_text_static(3, record_id);
+        Error err;
+        (void)stmts_.detach_outbox_refs.step(err);
+        return err;
+    }
+
     Error insert_outbox(std::string_view account_id,
                         std::string_view vault_id,
                         std::string_view operation_id,
@@ -1215,6 +1278,7 @@ private:
                         RecordAction action,
                         RecordEncoding enc,
                         std::span<const std::uint8_t> wire_payload,
+                        bool payload_inline,
                         std::int64_t created_ms) const {
         sqlite::StatementResetGuard guard(stmts_.insert_outbox);
         (void)stmts_.insert_outbox.bind_text_static(1, account_id);
@@ -1228,7 +1292,8 @@ private:
         (void)stmts_.insert_outbox.bind_int(9, static_cast<int>(action));
         (void)stmts_.insert_outbox.bind_int(10, static_cast<int>(enc));
         (void)stmts_.insert_outbox.bind_blob_static(11, wire_payload);
-        (void)stmts_.insert_outbox.bind_int64(12, created_ms);
+        (void)stmts_.insert_outbox.bind_int(12, payload_inline ? 1 : 0);
+        (void)stmts_.insert_outbox.bind_int64(13, created_ms);
         Error err;
         (void)stmts_.insert_outbox.step(err);
         if (err.code == ErrorCode::Conflict)

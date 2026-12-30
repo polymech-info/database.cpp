@@ -2,6 +2,9 @@
 
 #include "pm/database/codec.hpp"
 #include "pm/database/store.hpp"
+#if PM_DATABASE_HAS_SQLITE
+#include "pm/database/sqlite_engine.hpp"
+#endif
 
 #include <nlohmann/json.hpp>
 
@@ -436,11 +439,37 @@ void run_backend_suite(BackendKind kind,
             std::vector<OutboxEntry> ob;
             (void)enc_store->pending_outbox("acct-a", "v1", 10, ob);
             const bool leaked = !ob.empty() && contains_marker(ob[0].wire_payload, marker);
+            const std::vector<std::uint8_t> sec_v1_wire = ob.empty() ? std::vector<std::uint8_t>{}
+                                                                     : ob[0].wire_payload;
             Record read_back{};
             auto er = enc_store->get_record("acct-a", "v1", "sec-1", true, read_back);
             const bool decoded_ok = !er && contains_marker(read_back.payload, marker);
             log.check(!ep && !ob.empty() && !leaked && decoded_ok,
                       label + ":encrypted_roundtrip_no_outbox_leak", ep.message);
+
+            // Overwrite encrypted record before ack: op-sec-1 must preserve exact original wire bytes
+            const std::string marker2 = "SYNTH_SECRET_MARKER_992";
+            auto ep2 = enc_store->put_record(
+                PutOptions{
+                    .account_id = "acct-a",
+                    .vault_id = "v1",
+                    .collection = "turn",
+                    .record_id = "sec-1",
+                    .operation_id = "op-sec-2",
+                    .key_epoch = 1,
+                    .encrypt = true,
+                },
+                as_bytes(R"({"secret":")" + marker2 + R"("})"),
+                em);
+            std::vector<OutboxEntry> ob2;
+            (void)enc_store->pending_outbox("acct-a", "v1", 10, ob2);
+            const bool cow_enc_ok = !ep2 && ob2.size() == 2 &&
+                                    ob2[0].operation_id == "op-sec-1" &&
+                                    ob2[0].wire_payload == sec_v1_wire &&
+                                    ob2[1].operation_id == "op-sec-2" &&
+                                    ob2[1].wire_payload != sec_v1_wire &&
+                                    !contains_marker(ob2[1].wire_payload, marker2);
+            log.check(cow_enc_ok, label + ":encrypted_outbox_copy_on_overwrite", ep2.message);
 
             // Slice read on encrypted record must fail closed
             std::array<std::uint8_t, 8> enc_slice{};
@@ -487,6 +516,120 @@ void run_backend_suite(BackendKind kind,
         }
         log.check(!ex && uses_index, label + ":explain_uses_collection_sort_index",
                   plan.empty() ? "empty plan" : plan[0].detail);
+    }
+
+    // 10. Outbox copy-on-overwrite references (zero duplication + detach on update/delete/pull)
+    {
+        const std::string cow_acct = "acct-cow";
+        const std::string cow_vault = "v-cow";
+        const auto v1_bytes = as_bytes(R"({"ver":1,"body":"alpha-original-payload"})");
+        const auto v2_bytes = as_bytes(R"({"ver":2,"body":"beta-updated-payload"})");
+        const auto local_pull_bytes = as_bytes(R"({"ver":1,"body":"local-unacked-before-pull"})");
+        const auto remote_pull_bytes = as_bytes(R"({"ver":2,"body":"remote-server-overwrite"})");
+
+        RecordMeta m{};
+        auto e1 = store->put_record(
+            PutOptions{
+                .account_id = cow_acct,
+                .vault_id = cow_vault,
+                .collection = "doc",
+                .record_id = "cow-1",
+                .operation_id = "op-cow-1",
+            },
+            v1_bytes, m);
+
+        std::vector<OutboxEntry> ob1;
+        auto eo1 = store->pending_outbox(cow_acct, cow_vault, 20, ob1);
+        log.check(!e1 && !eo1 && ob1.size() == 1 && ob1[0].wire_payload == v1_bytes,
+                  label + ":outbox_ref_resolves_v1", e1.message);
+
+#if PM_DATABASE_HAS_SQLITE
+        if (kind == BackendKind::Sqlite && !db_path.empty() && db_path != ":memory:") {
+            Error ero;
+            auto ro = sqlite::Connection::open(
+                sqlite::ConnectionOptions{.path = db_path, .read_only = true}, ero);
+            Error es;
+            auto st = sqlite::Statement::prepare(
+                ro,
+                "SELECT payload_inline, length(wire_payload) FROM outbox WHERE operation_id='op-cow-1';",
+                es);
+            bool zero_dup = false;
+            if (!ero && !es && st.step(es))
+                zero_dup = (st.column_int(0) == 0 && st.column_int64(1) == 0);
+            log.check(zero_dup, label + ":outbox_ref_zero_inline_bytes",
+                      ero ? ero.message : es.message);
+        }
+#endif
+
+        // Overwrite before ack -> op-cow-1 must detach v1, op-cow-2 references v2
+        auto e2 = store->put_record(
+            PutOptions{
+                .account_id = cow_acct,
+                .vault_id = cow_vault,
+                .collection = "doc",
+                .record_id = "cow-1",
+                .operation_id = "op-cow-2",
+            },
+            v2_bytes, m);
+        std::vector<OutboxEntry> ob2;
+        auto eo2 = store->pending_outbox(cow_acct, cow_vault, 20, ob2);
+        log.check(!e2 && !eo2 && ob2.size() == 2 &&
+                      ob2[0].operation_id == "op-cow-1" && ob2[0].wire_payload == v1_bytes &&
+                      ob2[1].operation_id == "op-cow-2" && ob2[1].wire_payload == v2_bytes,
+                  label + ":outbox_cow_preserves_v1_on_overwrite", e2.message);
+
+        // Delete before ack -> op-cow-2 must detach v2, op-cow-3 is tombstone
+        auto e3 = store->delete_record(
+            DeleteOptions{
+                .account_id = cow_acct,
+                .vault_id = cow_vault,
+                .collection = "doc",
+                .record_id = "cow-1",
+                .operation_id = "op-cow-3",
+            },
+            m);
+        std::vector<OutboxEntry> ob3;
+        auto eo3 = store->pending_outbox(cow_acct, cow_vault, 20, ob3);
+        log.check(!e3 && !eo3 && ob3.size() == 3 &&
+                      ob3[0].wire_payload == v1_bytes &&
+                      ob3[1].wire_payload == v2_bytes &&
+                      ob3[2].action == RecordAction::Tombstone,
+                  label + ":outbox_cow_preserves_v2_on_delete", e3.message);
+
+        // Pull overwrite before ack -> unacked local op must keep local bytes, not remote bytes
+        auto ep_loc = store->put_record(
+            PutOptions{
+                .account_id = cow_acct,
+                .vault_id = cow_vault,
+                .collection = "doc",
+                .record_id = "cow-pull",
+                .operation_id = "op-cow-pull-local",
+            },
+            local_pull_bytes, m);
+        RemoteChange remote{
+            .account_id = cow_acct,
+            .vault_id = cow_vault,
+            .collection = "doc",
+            .record_id = "cow-pull",
+            .operation_id = "op-cow-pull-remote",
+            .server_revision = 2,
+            .action = RecordAction::Upsert,
+            .encoding = RecordEncoding::Plaintext,
+            .payload_is_json = true,
+            .wire_payload = remote_pull_bytes,
+            .updated_ms = 2000,
+        };
+        PullPageResult pr{};
+        auto ep_rem = store->apply_pull_page(cow_acct, cow_vault, std::span(&remote, 1), 1, false, pr);
+        std::vector<OutboxEntry> ob4;
+        auto eo4 = store->pending_outbox(cow_acct, cow_vault, 20, ob4);
+        bool pull_preserved = false;
+        for (const auto& entry : ob4) {
+            if (entry.operation_id == "op-cow-pull-local")
+                pull_preserved = (entry.wire_payload == local_pull_bytes);
+        }
+        log.check(!ep_loc && !ep_rem && !eo4 && pr.applied == 1 && pull_preserved,
+                  label + ":outbox_cow_preserves_local_on_pull", ep_rem.message);
     }
 }
 

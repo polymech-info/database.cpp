@@ -638,7 +638,7 @@ public:
             .backend_version = "0.1.0",
             .json_mode = "text",
             .payload_layout = "memory",
-            .schema_version = 2,
+            .schema_version = 3,
             .wal_enabled = false,
             .jsonb_supported = false,
             .fts5_supported = false,

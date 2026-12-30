@@ -11,7 +11,7 @@ Portable C++20 record, sync-replica, and benchmark library with a standalone CLI
 
 ## Low-level SQLite design & measured numbers
 
-Schema v2 separates compact metadata (`records`) from large payloads (`record_payloads`, `PayloadLayout::SplitTable` default), caches hot statements with `sqlite3_prepare_v3(..., SQLITE_PREPARE_PERSISTENT)`, uses `SQLITE_STATIC` zero-copy binds and non-owning `column_*_view()` reads, defaults to `16 KiB` pages + `32 MiB` page cache + `64 MiB` `mmap`, aligns descending `ORDER BY r.sort_key DESC, r.record_id DESC` with `(…, sort_key, record_id)` indexes to avoid `TEMP B-TREE` sorts, and exposes `put_batch()` and `read_payload_slice()` (`sqlite3_blob_open`).
+Schema v3 separates compact metadata (`records`) from large payloads (`record_payloads`, `PayloadLayout::SplitTable` default), replaces full-payload duplication in `outbox.wire_payload` with copy-on-overwrite references (`outbox.payload_inline = 0`, indexed via partial index `idx_outbox_scope_record_ref`, detaching a snapshot only if a record is overwritten/deleted/pulled before `ack_outbox`), caches hot statements with `sqlite3_prepare_v3(..., SQLITE_PREPARE_PERSISTENT)`, uses `SQLITE_STATIC` zero-copy binds and non-owning `column_*_view()` reads, defaults to `16 KiB` pages + `32 MiB` page cache + `64 MiB` `mmap`, aligns descending `ORDER BY r.sort_key DESC, r.record_id DESC` with `(…, sort_key, record_id)` indexes to avoid `TEMP B-TREE` sorts, and exposes `put_batch()` and `read_payload_slice()` (`sqlite3_blob_open`).
 
 Measured on Windows NTFS (MSVC Release/Dev `/W4`, SQLite 3.51.3):
 
@@ -31,7 +31,12 @@ Measured on Windows NTFS (MSVC Release/Dev `/W4`, SQLite 3.51.3):
 ### Known trade-offs & concurrency notes
 
 - **Plain UTF-8 JSON text + small `summary_json` is the default** over JSONB: `summary_json` queries run in `~0.3 ms` without JSONB's `+20%` write overhead, `+63%` full-read reconversion cost, or loss of `sqlite3_blob_open` slicing.
-- **Outbox write amplification (`2×` write latency & disk while pending)**: `outbox.wire_payload` currently duplicates large payloads on write. Future optimization: reference `record_payloads` until overwritten before ack, or spill oversized blobs to VFS.
+- **Outbox copy-on-overwrite references (Schema v3 — 2× write amplification eliminated)**: `put_record` / `put_batch` writes `outbox.payload_inline = 0` with an empty `wire_payload`, and `pending_outbox` resolves the live row from `record_payloads` / `records` (converting JSONB back via `json(...)` if needed). Before any subsequent `put`, `delete_record`, or `apply_pull_page` mutates an existing record, `detach_pending_outbox_refs` snapshots the previous wire bytes into `outbox.wire_payload` (`payload_inline = 1`) so unacked retries keep byte-identical plaintext or AEAD ciphertext.
+  - **Measured before vs. after (17.5 MiB large JSON workload & `pm-encryption vault-bench`):**
+    - `sqlite-tuned-text` (`--sync` ON): disk dropped from **`36.8 MiB` → `17.83 MiB`** (**`1.00×`** parity with `sqlite-tuned-text-nosync`'s `17.83 MiB`), write time ratio vs. `nosync` dropped from **`2.04×`** (`149 ms` vs `73 ms`) to **`~0.94–1.00×`** (`189.7 ms` vs `202.7 ms` in the same thermal run).
+    - `sqlite-tuned-jsonb` (`--sync` ON): disk dropped from **`36.6 MiB` → `17.64 MiB`** (`0.99×`).
+    - `pm-encryption vault-bench` (`llm xchacha20-sync`): DB size dropped from **`38.25 MiB` → `19.27 MiB`** (`1.00×` parity with `xchacha20-nosync`), and `xchacha20-sync` write throughput now matches `xchacha20-nosync` (`258.0 ms` vs `266.6 ms`).
+    - `queue-bench` (`D-queue-batched-readers`, 8 producers × 60 ops): `--sync` DB size is `10.53 MiB` vs `nosync` `10.50 MiB` (`1.003×`) with parity throughput (`1,457 ops/s` vs `1,248 ops/s`).
 - **Optional bounded single-writer `WriteQueue` + read-only WAL reader pool (`include/pm/database/write_queue.hpp`):**
   - Pinned SQLite `3.51.3` (`sqlite3_libversion_number() >= 3051003` asserted in `queue-selftest` for the WAL-reset corruption fix), plus `PRAGMA journal_size_limit = 32 MiB` default.
   - Separate queue capacity (`256` ops / `16 MiB`) vs. batch capacity (`64` ops / `2 MiB`), `WriteMode::{Buffered, Committed, Barrier}`, SAVEPOINT-isolated logical transactions (`commit_transactions_isolated`), `Buffered`-only coalescing, solo execution for oversized records (`> max_batch_bytes`), and `2` dedicated `SQLITE_OPEN_READONLY` WAL reader connections.

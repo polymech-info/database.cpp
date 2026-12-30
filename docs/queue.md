@@ -432,7 +432,10 @@ Identical durability (`WAL` + `synchronous=NORMAL`), 2 concurrent reader threads
 Key takeaways:
 - At **1 producer**, separating readers (`D`) cuts read p99 latency **21.5×** (`14.41 ms → 0.67 ms`) by keeping WAL reads off the writer mutex during 2 MiB writes.
 - At **16 producers**, `D` delivers **`14.0×`** higher throughput than shared-connection `A` and **`6.3×`** higher than multi-connection `B`, cuts write p99 **4×** (`148–151 ms → 37.6 ms`), and collapses `960` WAL commits into `69` batches (`13.9×` fewer commits).
-- Enabling the current full-payload outbox (`--sync`) still introduces a ~`1.4–2×` write-amplification cost — confirming that reference-based outbox deduplication (Section 3 above) is the next highest-leverage storage optimization.
+- **Schema v3 copy-on-overwrite outbox references (2× write amplification fixed):** `outbox.payload_inline = 0` now references `record_payloads` / `records` instead of duplicating payloads on write, materializing a detached copy only when a record is overwritten, deleted, or overwritten by `apply_pull_page` before `ack_outbox`. Post-fix parity in the same thermal run:
+  - `bench --mode compare` (`17.5 MiB` raw): `sqlite-tuned-text` (`--sync`) dropped from **`36.8 MiB` → `17.83 MiB`** (`1.00×` vs `nosync` `17.83 MiB`) and write ratio vs `nosync` dropped from **`2.04×` → `~0.94–1.00×`** (`189.7 ms` vs `202.7 ms`); `sqlite-tuned-jsonb` dropped from **`36.6 MiB` → `17.64 MiB`**.
+  - `queue-bench` (`D-queue-batched-readers`, 8 producers × 60 ops): `--sync` DB size `10.53 MiB` vs `nosync` `10.50 MiB` (`1.003×`) and throughput parity (`1,457 ops/s` vs `1,248 ops/s`).
+  - `pm-encryption vault-bench` (`llm xchacha20-sync`): DB size dropped from **`38.25 MiB` → `19.27 MiB`** (`1.00×` vs `xchacha20-nosync`), with write time matching `xchacha20-nosync` (`258.0 ms` vs `266.6 ms`).
 
 ## 4. Flat files vs. SQLite baselines (`pm-database bench --mode compare`)
 
