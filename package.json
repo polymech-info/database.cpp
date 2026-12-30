@@ -1,0 +1,20 @@
+{
+  "name": "@polymech/pm-database",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Standalone PolyMech database and sync-replica library (SQLite default backend) and pm-database CLI.",
+  "scripts": {
+    "configure": "node scripts/cmake.mjs --preset dev",
+    "configure:release": "node scripts/cmake.mjs --preset release",
+    "build:cpp": "npm run configure && node scripts/cmake.mjs --build --preset dev --target pm-database",
+    "build:cpp-fast": "node scripts/ninja.mjs --preset dev --target pm-database",
+    "build:cpp:release": "npm run configure:release && node scripts/cmake.mjs --build --preset release --target pm-database",
+    "test": "node tests/run.mjs",
+    "test:core": "node tests/test-core.mjs",
+    "test:sync": "node tests/test-sync.mjs",
+    "test:crypto": "node tests/test-crypto-optin.mjs",
+    "test:bench": "node tests/test-large-json.mjs",
+    "test:build": "npm run build:cpp && npm test"
+  }
+}

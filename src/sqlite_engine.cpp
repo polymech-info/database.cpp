@@ -1,0 +1,399 @@
+#include "pm/database/sqlite_engine.hpp"
+
+#include <sqlite3.h>
+
+#include <cstring>
+#include <limits>
+#include <utility>
+
+namespace pm::database::sqlite {
+namespace {
+
+std::string path_to_utf8(const std::filesystem::path& p) {
+    if (p.empty())
+        return ":memory:";
+#if defined(__cpp_char8_t)
+    const auto u8 = p.u8string();
+    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+#else
+    return p.u8string();
+#endif
+}
+
+Error map_sqlite_error(sqlite3* db, int rc, std::string_view context) {
+    const char* msg = db ? sqlite3_errmsg(db) : sqlite3_errstr(rc);
+    std::string text(context);
+    text += ": ";
+    text += msg ? msg : "unknown sqlite error";
+    const int base = rc & 0xFF;
+    if (base == SQLITE_BUSY || base == SQLITE_LOCKED)
+        return Error::make(ErrorCode::Busy, std::move(text));
+    if (base == SQLITE_CORRUPT || base == SQLITE_NOTADB)
+        return Error::make(ErrorCode::Corrupt, std::move(text));
+    if (base == SQLITE_CONSTRAINT)
+        return Error::make(ErrorCode::Conflict, std::move(text));
+    if (base == SQLITE_IOERR || base == SQLITE_FULL || base == SQLITE_CANTOPEN || base == SQLITE_READONLY)
+        return Error::make(ErrorCode::IoError, std::move(text));
+    return Error::make(ErrorCode::IoError, std::move(text));
+}
+
+} // namespace
+
+Connection::~Connection() {
+    if (db_) {
+        sqlite3_close_v2(db_);
+        db_ = nullptr;
+    }
+}
+
+Connection::Connection(Connection&& other) noexcept : db_(std::exchange(other.db_, nullptr)) {}
+
+Connection& Connection::operator=(Connection&& other) noexcept {
+    if (this != &other) {
+        if (db_)
+            sqlite3_close_v2(db_);
+        db_ = std::exchange(other.db_, nullptr);
+    }
+    return *this;
+}
+
+Connection Connection::open(const ConnectionOptions& opts, Error& err) {
+    err = Error::ok();
+    const std::string utf8 = path_to_utf8(opts.path);
+    const bool in_memory = (utf8 == ":memory:");
+
+    if (!in_memory && opts.path.has_parent_path()) {
+        std::error_code ec;
+        std::filesystem::create_directories(opts.path.parent_path(), ec);
+        if (ec) {
+            err = Error::make(ErrorCode::IoError, "failed to create database parent directory: " + ec.message());
+            return {};
+        }
+    }
+
+    sqlite3* raw = nullptr;
+    const int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_URI;
+    const int rc = sqlite3_open_v2(utf8.c_str(), &raw, flags, nullptr);
+    if (rc != SQLITE_OK) {
+        err = map_sqlite_error(raw, rc, "sqlite3_open_v2");
+        if (raw)
+            sqlite3_close_v2(raw);
+        return {};
+    }
+
+    Connection conn(raw);
+    sqlite3_busy_timeout(conn.db_, static_cast<int>(opts.busy_timeout_ms));
+
+    if (opts.page_size != 0 && !in_memory) {
+        // Takes effect only on a freshly created empty DB; harmless no-op otherwise.
+        (void)conn.exec("PRAGMA page_size = " + std::to_string(opts.page_size) + ";");
+    }
+    if (opts.foreign_keys) {
+        if (auto e = conn.exec("PRAGMA foreign_keys = ON;")) {
+            err = std::move(e);
+            return {};
+        }
+    }
+    if (opts.wal && !in_memory) {
+        std::string mode;
+        if (auto e = conn.pragma_text("PRAGMA journal_mode = WAL;", mode)) {
+            err = std::move(e);
+            return {};
+        }
+        if (auto e = conn.exec("PRAGMA synchronous = NORMAL;")) {
+            err = std::move(e);
+            return {};
+        }
+    }
+    if (opts.cache_size_kib != 0) {
+        if (auto e = conn.exec("PRAGMA cache_size = " + std::to_string(opts.cache_size_kib) + ";")) {
+            err = std::move(e);
+            return {};
+        }
+    }
+    (void)conn.exec("PRAGMA temp_store = MEMORY;");
+    return conn;
+}
+
+Error Connection::exec(std::string_view sql) const {
+    if (!db_)
+        return Error::make(ErrorCode::InvalidArgument, "sqlite connection is closed");
+    std::string copy(sql);
+    char* errmsg = nullptr;
+    const int rc = sqlite3_exec(db_, copy.c_str(), nullptr, nullptr, &errmsg);
+    if (rc != SQLITE_OK) {
+        std::string text = errmsg ? errmsg : sqlite3_errmsg(db_);
+        if (errmsg)
+            sqlite3_free(errmsg);
+        return map_sqlite_error(db_, rc, text);
+    }
+    return Error::ok();
+}
+
+Error Connection::pragma_int64(std::string_view pragma_sql, std::int64_t& out) const {
+    Error err;
+    auto stmt = Statement::prepare(*this, pragma_sql, err);
+    if (err)
+        return err;
+    if (!stmt.step(err)) {
+        if (err)
+            return err;
+        return Error::make(ErrorCode::NotFound, "pragma returned no rows");
+    }
+    out = stmt.column_int64(0);
+    return Error::ok();
+}
+
+Error Connection::pragma_text(std::string_view pragma_sql, std::string& out) const {
+    Error err;
+    auto stmt = Statement::prepare(*this, pragma_sql, err);
+    if (err)
+        return err;
+    if (!stmt.step(err)) {
+        if (err)
+            return err;
+        return Error::make(ErrorCode::NotFound, "pragma returned no rows");
+    }
+    out = stmt.column_text(0);
+    return Error::ok();
+}
+
+Error Connection::checkpoint_wal() const {
+    if (!db_)
+        return Error::make(ErrorCode::InvalidArgument, "sqlite connection is closed");
+    int log_frames = 0;
+    int ckpt_frames = 0;
+    const int rc = sqlite3_wal_checkpoint_v2(db_, nullptr, SQLITE_CHECKPOINT_TRUNCATE, &log_frames, &ckpt_frames);
+    if (rc != SQLITE_OK)
+        return map_sqlite_error(db_, rc, "sqlite3_wal_checkpoint_v2");
+    return Error::ok();
+}
+
+std::string Connection::lib_version() {
+    return sqlite3_libversion();
+}
+
+bool Connection::supports_jsonb() {
+    return sqlite3_libversion_number() >= 3045000;
+}
+
+bool Connection::supports_fts5() {
+    return sqlite3_compileoption_used("ENABLE_FTS5") != 0;
+}
+
+Statement::~Statement() {
+    if (stmt_) {
+        sqlite3_finalize(stmt_);
+        stmt_ = nullptr;
+    }
+}
+
+Statement::Statement(Statement&& other) noexcept
+    : db_(std::exchange(other.db_, nullptr)),
+      stmt_(std::exchange(other.stmt_, nullptr)) {}
+
+Statement& Statement::operator=(Statement&& other) noexcept {
+    if (this != &other) {
+        if (stmt_)
+            sqlite3_finalize(stmt_);
+        db_ = std::exchange(other.db_, nullptr);
+        stmt_ = std::exchange(other.stmt_, nullptr);
+    }
+    return *this;
+}
+
+Statement Statement::prepare(const Connection& conn, std::string_view sql, Error& err) {
+    err = Error::ok();
+    if (!conn.valid()) {
+        err = Error::make(ErrorCode::InvalidArgument, "sqlite connection is closed");
+        return {};
+    }
+    sqlite3_stmt* raw = nullptr;
+    const int rc = sqlite3_prepare_v2(conn.raw(), sql.data(), static_cast<int>(sql.size()), &raw, nullptr);
+    if (rc != SQLITE_OK) {
+        err = map_sqlite_error(conn.raw(), rc, "sqlite3_prepare_v2");
+        return {};
+    }
+    return Statement(conn.raw(), raw);
+}
+
+Error Statement::reset() const {
+    if (!stmt_)
+        return Error::make(ErrorCode::InvalidArgument, "statement is closed");
+    sqlite3_clear_bindings(stmt_);
+    const int rc = sqlite3_reset(stmt_);
+    return rc == SQLITE_OK ? Error::ok() : map_sqlite_error(db_, rc, "sqlite3_reset");
+}
+
+Error Statement::bind_null(int index) const {
+    const int rc = sqlite3_bind_null(stmt_, index);
+    return rc == SQLITE_OK ? Error::ok() : map_sqlite_error(db_, rc, "sqlite3_bind_null");
+}
+
+Error Statement::bind_int(int index, int value) const {
+    const int rc = sqlite3_bind_int(stmt_, index, value);
+    return rc == SQLITE_OK ? Error::ok() : map_sqlite_error(db_, rc, "sqlite3_bind_int");
+}
+
+Error Statement::bind_int64(int index, std::int64_t value) const {
+    const int rc = sqlite3_bind_int64(stmt_, index, static_cast<sqlite3_int64>(value));
+    return rc == SQLITE_OK ? Error::ok() : map_sqlite_error(db_, rc, "sqlite3_bind_int64");
+}
+
+Error Statement::bind_text(int index, std::string_view value) const {
+    if (value.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+        return Error::make(ErrorCode::PayloadTooLarge, "text binding exceeds SQLite int length");
+    const char* ptr = value.empty() ? "" : value.data();
+    const int rc = sqlite3_bind_text(stmt_, index, ptr, static_cast<int>(value.size()), SQLITE_TRANSIENT);
+    return rc == SQLITE_OK ? Error::ok() : map_sqlite_error(db_, rc, "sqlite3_bind_text");
+}
+
+Error Statement::bind_blob(int index, std::span<const std::uint8_t> value) const {
+    if (value.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+        return Error::make(ErrorCode::PayloadTooLarge, "blob binding exceeds SQLite int length");
+    const void* ptr = value.empty() ? static_cast<const void*>("") : static_cast<const void*>(value.data());
+    const int rc = sqlite3_bind_blob(stmt_, index, ptr, static_cast<int>(value.size()), SQLITE_TRANSIENT);
+    return rc == SQLITE_OK ? Error::ok() : map_sqlite_error(db_, rc, "sqlite3_bind_blob");
+}
+
+bool Statement::step(Error& err) const {
+    err = Error::ok();
+    const int rc = sqlite3_step(stmt_);
+    if (rc == SQLITE_ROW)
+        return true;
+    if (rc == SQLITE_DONE)
+        return false;
+    err = map_sqlite_error(db_, rc, "sqlite3_step");
+    return false;
+}
+
+bool Statement::column_is_null(int col) const {
+    return sqlite3_column_type(stmt_, col) == SQLITE_NULL;
+}
+
+int Statement::column_int(int col) const {
+    return sqlite3_column_int(stmt_, col);
+}
+
+std::int64_t Statement::column_int64(int col) const {
+    return static_cast<std::int64_t>(sqlite3_column_int64(stmt_, col));
+}
+
+std::string Statement::column_text(int col) const {
+    const unsigned char* text = sqlite3_column_text(stmt_, col);
+    const int bytes = sqlite3_column_bytes(stmt_, col);
+    if (!text || bytes <= 0)
+        return {};
+    return std::string(reinterpret_cast<const char*>(text), static_cast<std::size_t>(bytes));
+}
+
+std::vector<std::uint8_t> Statement::column_blob(int col) const {
+    const void* data = sqlite3_column_blob(stmt_, col);
+    const int bytes = sqlite3_column_bytes(stmt_, col);
+    if (!data || bytes <= 0)
+        return {};
+    const auto* ptr = static_cast<const std::uint8_t*>(data);
+    return std::vector<std::uint8_t>(ptr, ptr + static_cast<std::size_t>(bytes));
+}
+
+Transaction::~Transaction() {
+    rollback();
+}
+
+Transaction::Transaction(Transaction&& other) noexcept
+    : conn_(std::exchange(other.conn_, nullptr)),
+      active_(std::exchange(other.active_, false)) {}
+
+Transaction& Transaction::operator=(Transaction&& other) noexcept {
+    if (this != &other) {
+        rollback();
+        conn_ = std::exchange(other.conn_, nullptr);
+        active_ = std::exchange(other.active_, false);
+    }
+    return *this;
+}
+
+Transaction Transaction::begin_immediate(const Connection& conn, Error& err) {
+    err = conn.exec("BEGIN IMMEDIATE;");
+    if (err)
+        return {};
+    return Transaction(&conn);
+}
+
+Error Transaction::commit() {
+    if (!active_ || !conn_)
+        return Error::ok();
+    active_ = false;
+    return conn_->exec("COMMIT;");
+}
+
+void Transaction::rollback() noexcept {
+    if (!active_ || !conn_)
+        return;
+    active_ = false;
+    (void)conn_->exec("ROLLBACK;");
+}
+
+Error run_migrations(const Connection& conn,
+                     std::span<const Migration> migrations,
+                     std::uint32_t& current_version_out) {
+    current_version_out = 0;
+    if (auto e = conn.exec(
+            "CREATE TABLE IF NOT EXISTS schema_migrations ("
+            "  version INTEGER PRIMARY KEY,"
+            "  name TEXT NOT NULL,"
+            "  applied_ms INTEGER NOT NULL"
+            ");")) {
+        return Error::make(ErrorCode::MigrationFailed, "create schema_migrations failed: " + e.message);
+    }
+
+    {
+        Error err;
+        auto stmt = Statement::prepare(conn, "SELECT COALESCE(MAX(version), 0) FROM schema_migrations;", err);
+        if (err)
+            return Error::make(ErrorCode::MigrationFailed, err.message);
+        if (stmt.step(err))
+            current_version_out = static_cast<std::uint32_t>(stmt.column_int64(0));
+        if (err)
+            return Error::make(ErrorCode::MigrationFailed, err.message);
+    }
+
+    for (const auto& m : migrations) {
+        if (m.version == 0)
+            return Error::make(ErrorCode::MigrationFailed, "migration version must be > 0");
+        if (m.version <= current_version_out)
+            continue;
+
+        Error err;
+        auto tx = Transaction::begin_immediate(conn, err);
+        if (err)
+            return Error::make(ErrorCode::MigrationFailed, err.message);
+
+        if (auto e = conn.exec(m.sql))
+            return Error::make(ErrorCode::MigrationFailed,
+                               "migration v" + std::to_string(m.version) + " (" + std::string(m.name) + ") failed: " + e.message);
+
+        auto ins = Statement::prepare(
+            conn,
+            "INSERT INTO schema_migrations(version, name, applied_ms) "
+            "VALUES(?1, ?2, CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER));",
+            err);
+        if (err)
+            return Error::make(ErrorCode::MigrationFailed, err.message);
+        if (auto e = ins.bind_int64(1, static_cast<std::int64_t>(m.version)))
+            return Error::make(ErrorCode::MigrationFailed, e.message);
+        if (auto e = ins.bind_text(2, m.name))
+            return Error::make(ErrorCode::MigrationFailed, e.message);
+        (void)ins.step(err);
+        if (err)
+            return Error::make(ErrorCode::MigrationFailed, err.message);
+
+        if (auto e = tx.commit())
+            return Error::make(ErrorCode::MigrationFailed, e.message);
+        current_version_out = m.version;
+    }
+
+    return Error::ok();
+}
+
+} // namespace pm::database::sqlite

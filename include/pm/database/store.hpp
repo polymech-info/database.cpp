@@ -1,0 +1,102 @@
+#pragma once
+
+#include "pm/database/codec.hpp"
+#include "pm/database/error.hpp"
+#include "pm/database/types.hpp"
+
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <string_view>
+#include <vector>
+
+namespace pm::database {
+
+/**
+ * Backend-agnostic transactional record and sync-replica store.
+ *
+ * SQLite is the default backend (`BackendKind::Sqlite`); `BackendKind::Memory`
+ * provides a reference backend with identical semantics for differential tests.
+ * Additional backends (e.g. PostgreSQL) can implement this same contract.
+ */
+class RecordStore {
+public:
+    virtual ~RecordStore() = default;
+
+    virtual BackendCapabilities capabilities() const = 0;
+
+    /// Atomic local write + optional sync outbox enqueue in one transaction.
+    virtual Error put_record(const PutOptions& opts,
+                             std::span<const std::uint8_t> payload,
+                             RecordMeta& out) = 0;
+
+    /// Atomic tombstone write + optional sync outbox enqueue in one transaction.
+    virtual Error delete_record(const DeleteOptions& opts, RecordMeta& out) = 0;
+
+    /// Read one record scoped strictly to (account_id, vault_id, record_id).
+    virtual Error get_record(std::string_view account_id,
+                             std::string_view vault_id,
+                             std::string_view record_id,
+                             bool include_payload,
+                             Record& out) = 0;
+
+    /// Query records; metadata-only by default (`opts.include_payload == false`).
+    virtual Error query_records(const QueryOptions& opts,
+                                std::vector<Record>& out) = 0;
+
+    /// List pending outbox entries for (account_id, vault_id) in FIFO order.
+    virtual Error pending_outbox(std::string_view account_id,
+                                 std::string_view vault_id,
+                                 std::size_t limit,
+                                 std::vector<OutboxEntry>& out) = 0;
+
+    /**
+     * Acknowledge a single outbox operation after server commit.
+     * Clears only the matching operation_id, preserves newer local edits, and
+     * never advances the pull cursor.
+     */
+    virtual Error ack_outbox(std::string_view account_id,
+                             std::string_view vault_id,
+                             std::string_view operation_id,
+                             std::uint64_t server_revision) = 0;
+
+    virtual Error get_cursor(std::string_view account_id,
+                             std::string_view vault_id,
+                             std::uint64_t& cursor_out) = 0;
+
+    /**
+     * Apply one remote sync page and advance the cursor atomically.
+     * On any authentication/codec/validation/fault failure, rolls back the
+     * entire page and leaves the cursor unchanged. Never enqueues imported
+     * changes into the outbox.
+     */
+    virtual Error apply_pull_page(std::string_view account_id,
+                                  std::string_view vault_id,
+                                  std::span<const RemoteChange> changes,
+                                  std::uint64_t next_cursor,
+                                  bool is_snapshot_bootstrap,
+                                  PullPageResult& out) = 0;
+
+    virtual Error explain_query(const QueryOptions& opts,
+                                std::vector<QueryPlanRow>& out) = 0;
+
+    virtual Error checkpoint() = 0;
+    virtual Error health(HealthReport& out) = 0;
+
+    /// Deterministic fault-injection hook for crash/rollback tests.
+    virtual void set_fault_point(FaultPoint point) noexcept = 0;
+};
+
+/// Open a store with the requested backend (default: SQLite) and optional codec.
+std::unique_ptr<RecordStore> open_store(const OpenOptions& opts,
+                                        std::shared_ptr<PayloadCodec> codec,
+                                        Error& err);
+
+/// Convenience overload using PassThroughCodec (plaintext / local-only).
+std::unique_ptr<RecordStore> open_store(const OpenOptions& opts, Error& err);
+
+/// Pure validation helpers shared across all backends.
+Error validate_identifier(std::string_view value, std::string_view field_name, std::size_t max_bytes);
+Error validate_json_utf8(std::span<const std::uint8_t> bytes, std::string_view field_name);
+
+} // namespace pm::database
