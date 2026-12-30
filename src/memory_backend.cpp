@@ -112,6 +112,41 @@ public:
         return Error::ok();
     }
 
+    Error commit_transactions_isolated(
+        std::span<const LogicalTransaction> txs,
+        std::vector<LogicalTransactionResult>& results_out) override {
+        results_out.clear();
+        if (txs.empty())
+            return Error::ok();
+        std::lock_guard lock(mutex_);
+        results_out.resize(txs.size());
+        for (std::size_t i = 0; i < txs.size(); ++i) {
+            const auto saved_records = records_;
+            const auto saved_outbox = outbox_;
+            const auto saved_seq = next_seq_;
+            std::vector<RecordMeta> metas;
+            metas.reserve(txs[i].puts.size());
+            Error tx_err = Error::ok();
+            for (const auto& op : txs[i].puts) {
+                RecordMeta meta{};
+                if (auto e = put_record_locked(op.options, op.payload, meta)) {
+                    tx_err = std::move(e);
+                    break;
+                }
+                metas.push_back(std::move(meta));
+            }
+            if (tx_err) {
+                records_ = saved_records;
+                outbox_ = saved_outbox;
+                next_seq_ = saved_seq;
+                results_out[i].error = std::move(tx_err);
+            } else {
+                results_out[i].metas = std::move(metas);
+            }
+        }
+        return Error::ok();
+    }
+
     Error put_record(const PutOptions& opts,
                      std::span<const std::uint8_t> payload,
                      RecordMeta& out) override {

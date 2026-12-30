@@ -35,6 +35,19 @@ public:
     virtual Error put_batch(std::span<const BatchPutItem> items,
                             std::vector<RecordMeta>& out) = 0;
 
+    /**
+     * Group-commit multiple independent logical transactions inside ONE outer
+     * backend transaction, isolating each logical transaction with a SAVEPOINT.
+     *
+     * If one logical transaction fails (e.g. revision conflict or invalid JSON),
+     * only that transaction rolls back and receives its Error in results_out[i].
+     * If the outer COMMIT itself fails, returns that Error and callers must treat
+     * every transaction in the batch as uncommitted.
+     */
+    virtual Error commit_transactions_isolated(
+        std::span<const LogicalTransaction> txs,
+        std::vector<LogicalTransactionResult>& results_out) = 0;
+
     /// Atomic tombstone write + optional sync outbox enqueue in one transaction.
     virtual Error delete_record(const DeleteOptions& opts, RecordMeta& out) = 0;
 

@@ -56,6 +56,7 @@ struct OpenOptions {
     BackendKind backend = BackendKind::Sqlite;
     /// Empty or ":memory:" opens an in-memory SQLite database when backend == Sqlite.
     std::filesystem::path path;
+    bool read_only = false;
     JsonStorageMode json_mode = JsonStorageMode::Text;
     PayloadLayout payload_layout = PayloadLayout::SplitTable;
     bool wal = true;
@@ -66,6 +67,8 @@ struct OpenOptions {
     std::int32_t cache_size_kib = -32768;
     /// SQLite mmap_size in bytes (0 disables mmap).
     std::int64_t mmap_size_bytes = 64LL * 1024 * 1024;
+    /// Limits retained -wal file size after checkpoint reset (default 32 MiB).
+    std::int64_t journal_size_limit_bytes = 32LL * 1024 * 1024;
     bool foreign_keys = true;
     /// Fail fast on invalid UTF-8 JSON when payload_is_json is true.
     bool strict_json = true;
@@ -133,6 +136,29 @@ struct PutOptions {
 struct BatchPutItem {
     PutOptions options;
     std::span<const std::uint8_t> payload;
+};
+
+/// Owned single record write inside a queued LogicalTransaction.
+struct LogicalWriteOp {
+    PutOptions options;
+    std::vector<std::uint8_t> payload;
+};
+
+/// Atomic multi-op unit submitted to WriteQueue or commit_transactions_isolated().
+struct LogicalTransaction {
+    std::vector<LogicalWriteOp> puts;
+
+    std::size_t approx_bytes() const noexcept {
+        std::size_t total = 0;
+        for (const auto& op : puts)
+            total += op.payload.size() + op.options.summary_json.size() + 128;
+        return total;
+    }
+};
+
+struct LogicalTransactionResult {
+    Error error;
+    std::vector<RecordMeta> metas;
 };
 
 struct DeleteOptions {

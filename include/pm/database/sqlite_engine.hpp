@@ -23,11 +23,14 @@ struct Migration {
 
 struct ConnectionOptions {
     std::filesystem::path path;
+    bool read_only = false;
     bool wal = true;
     std::uint32_t busy_timeout_ms = 5000;
     std::uint32_t page_size = 16384;
     std::int32_t cache_size_kib = -32768;
     std::int64_t mmap_size_bytes = 64LL * 1024 * 1024;
+    /// Limits retained -wal size after checkpoint reset (default 32 MiB).
+    std::int64_t journal_size_limit_bytes = 32LL * 1024 * 1024;
     bool foreign_keys = true;
 };
 
@@ -55,6 +58,7 @@ public:
     Error checkpoint_wal() const;
 
     static std::string lib_version();
+    static int lib_version_number();
     static bool supports_jsonb();
     static bool supports_fts5();
 

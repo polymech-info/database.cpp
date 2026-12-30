@@ -276,6 +276,9 @@ public:
                           "SELECT cursor FROM sync_cursors WHERE account_id=?1 AND vault_id=?2;"))
             return e;
 
+        if (opts_.read_only)
+            return Error::ok();
+
         if (auto e = prep(stmts_.upsert_cursor,
                           "INSERT INTO sync_cursors(account_id, vault_id, cursor, updated_ms) "
                           "VALUES(?1, ?2, ?3, ?4) "
@@ -349,6 +352,74 @@ public:
             out.push_back(std::move(meta));
         }
         return tx.commit();
+    }
+
+    Error commit_transactions_isolated(
+        std::span<const LogicalTransaction> txs,
+        std::vector<LogicalTransactionResult>& results_out) override {
+        results_out.clear();
+        if (txs.empty())
+            return Error::ok();
+        if (opts_.read_only)
+            return Error::make(ErrorCode::InvalidArgument, "cannot write on read-only store");
+
+        std::lock_guard lock(mutex_);
+        Error err;
+        auto outer = sqlite::Transaction::begin_immediate(conn_, err);
+        if (err)
+            return err;
+
+        results_out.resize(txs.size());
+        const bool use_savepoints = txs.size() > 1;
+        for (std::size_t i = 0; i < txs.size(); ++i) {
+            const auto& ltx = txs[i];
+            if (ltx.puts.empty())
+                continue;
+            const std::string sp = "sp_" + std::to_string(i);
+            if (use_savepoints) {
+                if (auto e = conn_.exec("SAVEPOINT " + sp + ";")) {
+                    results_out.clear();
+                    return e;
+                }
+            }
+            std::vector<RecordMeta> metas;
+            metas.reserve(ltx.puts.size());
+            Error tx_err = Error::ok();
+            for (const auto& op : ltx.puts) {
+                RecordMeta meta{};
+                if (auto e = put_one_in_tx(op.options, op.payload, meta)) {
+                    tx_err = std::move(e);
+                    break;
+                }
+                metas.push_back(std::move(meta));
+            }
+            if (tx_err) {
+                if (use_savepoints) {
+                    (void)conn_.exec("ROLLBACK TO SAVEPOINT " + sp + ";");
+                    (void)conn_.exec("RELEASE SAVEPOINT " + sp + ";");
+                    results_out[i].error = std::move(tx_err);
+                } else {
+                    // Single logical tx in outer transaction: let RAII outer rollback cleanly.
+                    results_out[0].error = std::move(tx_err);
+                    return Error::ok();
+                }
+            } else {
+                if (use_savepoints) {
+                    if (auto e = conn_.exec("RELEASE SAVEPOINT " + sp + ";")) {
+                        results_out.clear();
+                        return e;
+                    }
+                }
+                results_out[i].metas = std::move(metas);
+            }
+        }
+
+        if (auto e = outer.commit()) {
+            // Never report success when outer COMMIT fails.
+            results_out.clear();
+            return e;
+        }
+        return Error::ok();
     }
 
     Error delete_record(const DeleteOptions& opts, RecordMeta& out) override {
@@ -1329,11 +1400,13 @@ std::unique_ptr<RecordStore> open_sqlite_store(const OpenOptions& opts,
 
     const sqlite::ConnectionOptions conn_opts{
         .path = opts.path,
+        .read_only = opts.read_only,
         .wal = opts.wal,
         .busy_timeout_ms = opts.busy_timeout_ms,
         .page_size = opts.page_size,
         .cache_size_kib = opts.cache_size_kib,
         .mmap_size_bytes = opts.mmap_size_bytes,
+        .journal_size_limit_bytes = opts.journal_size_limit_bytes,
         .foreign_keys = opts.foreign_keys,
     };
     auto conn = sqlite::Connection::open(conn_opts, err);
@@ -1341,9 +1414,18 @@ std::unique_ptr<RecordStore> open_sqlite_store(const OpenOptions& opts,
         return nullptr;
 
     std::uint32_t version = 0;
-    err = sqlite::run_migrations(conn, k_schema_migrations, version);
-    if (err)
-        return nullptr;
+    if (opts.read_only) {
+        std::int64_t uv = 0;
+        if (auto e = conn.pragma_int64("PRAGMA user_version;", uv)) {
+            err = std::move(e);
+            return nullptr;
+        }
+        version = static_cast<std::uint32_t>(uv);
+    } else {
+        err = sqlite::run_migrations(conn, k_schema_migrations, version);
+        if (err)
+            return nullptr;
+    }
 
     auto store = std::make_unique<SqliteStore>(opts, std::move(codec), std::move(conn), version);
     err = store->init_statements();

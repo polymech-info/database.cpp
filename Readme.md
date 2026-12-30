@@ -32,7 +32,15 @@ Measured on Windows NTFS (MSVC Release/Dev `/W4`, SQLite 3.51.3):
 
 - **Plain UTF-8 JSON text + small `summary_json` is the default** over JSONB: `summary_json` queries run in `~0.3 ms` without JSONB's `+20%` write overhead, `+63%` full-read reconversion cost, or loss of `sqlite3_blob_open` slicing.
 - **Outbox write amplification (`2×` write latency & disk while pending)**: `outbox.wire_payload` currently duplicates large payloads on write. Future optimization: reference `record_payloads` until overwritten before ack, or spill oversized blobs to VFS.
-- **No internal SQLite commit queue**: even in WAL mode, SQLite is strictly single-writer per database file. Multiple connections contend via `busy_timeout` polling backoff (not FIFO), and sharing one mutexed connection serializes readers behind writers. For high-frequency multi-source in-process writes on the same table, add a bounded MPSC group-commit `WriteQueue` (`max_ops` + `max_bytes` backpressure) draining into `put_batch()`, pair it with separate `SQLITE_OPEN_READONLY` reader connection(s) so WAL readers never block on writes, and set `PRAGMA journal_size_limit` to bound post-checkpoint `-wal` size.
+- **Optional bounded single-writer `WriteQueue` + read-only WAL reader pool (`include/pm/database/write_queue.hpp`):**
+  - Pinned SQLite `3.51.3` (`sqlite3_libversion_number() >= 3051003` asserted in `queue-selftest` for the WAL-reset corruption fix), plus `PRAGMA journal_size_limit = 32 MiB` default.
+  - Separate queue capacity (`256` ops / `16 MiB`) vs. batch capacity (`64` ops / `2 MiB`), `WriteMode::{Buffered, Committed, Barrier}`, SAVEPOINT-isolated logical transactions (`commit_transactions_isolated`), `Buffered`-only coalescing, solo execution for oversized records (`> max_batch_bytes`), and `2` dedicated `SQLITE_OPEN_READONLY` WAL reader connections.
+  - **Windows timer-tick finding:** `coalesce_window_ms` sleeps **only** when all queued entries are fire-and-forget `Buffered` writes; any waiting `Committed` or `Barrier` entry triggers immediate zero-sleep **opportunistic group commit** (avoids Windows' `15.625 ms` `wait_for(2ms)` timer tick, which otherwise caps throughput at `519 ops/s`).
+  - **Measured contention matrix (`pm-database queue-bench`, mixed `1 KiB / 16 KiB / 256 KiB / 2 MiB` JSON + 2 concurrent readers, WAL + `synchronous=NORMAL`):**
+    - `1` producer: `A-shared-conn` `831 ops/s` (`read p99=14.41 ms`) vs. `D-queue-batched-readers` **`2,011 ops/s`** (`read p99=0.67 ms`, **21.5× lower read tail**).
+    - `8` producers (nosync): `A` `322–1,372 ops/s` (`w_p99=33–116 ms`), `B-multi-conn` `1,502–2,268 ops/s` (`w_p99=44–89 ms`), `C-queue-nobatch` `2,848 ops/s` vs. **`D-queue-batched-readers` `4,507 ops/s` (`89.2 MiB/s`, `w_p50/95/99=0.62/6.80/25.74 ms`, `read p99=0.30 ms`, `94` batches, `busy=0`)**.
+    - `16` producers (nosync): `A` `546 ops/s` (`w_p99=148 ms`), `B` `1,216 ops/s` (`w_p99=151 ms`), `C` `3,221 ops/s` vs. **`D` `7,646 ops/s` (`135.4 MiB/s`, `14×` over A / `6.3×` over B, `w_p95=4.92 ms`, `read p99=0.38 ms`, `69` commits instead of `960`)**.
+    - `8` producers (with outbox `--sync`): `A` `976 ops/s`, `B` `993 ops/s`, `C` `1,624 ops/s` vs. **`D` `3,175 ops/s` (`62.8 MiB/s`, `w_p95=5.39 ms`, `read p99=0.41 ms`)**.
 
 ## Build and test
 

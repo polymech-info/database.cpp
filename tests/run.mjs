@@ -9,6 +9,7 @@ const files = [
   'test-sync.mjs',
   'test-crypto-optin.mjs',
   'test-large-json.mjs',
+  'test-queue.mjs',
 ];
 
 let failed = 0;

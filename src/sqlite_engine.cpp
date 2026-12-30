@@ -62,7 +62,7 @@ Connection Connection::open(const ConnectionOptions& opts, Error& err) {
     const std::string utf8 = path_to_utf8(opts.path);
     const bool in_memory = (utf8 == ":memory:");
 
-    if (!in_memory && opts.path.has_parent_path()) {
+    if (!in_memory && !opts.read_only && opts.path.has_parent_path()) {
         std::error_code ec;
         std::filesystem::create_directories(opts.path.parent_path(), ec);
         if (ec) {
@@ -72,7 +72,9 @@ Connection Connection::open(const ConnectionOptions& opts, Error& err) {
     }
 
     sqlite3* raw = nullptr;
-    const int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_URI;
+    const int flags = opts.read_only
+                          ? (SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_URI)
+                          : (SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_URI);
     const int rc = sqlite3_open_v2(utf8.c_str(), &raw, flags, nullptr);
     if (rc != SQLITE_OK) {
         err = map_sqlite_error(raw, rc, "sqlite3_open_v2");
@@ -84,25 +86,33 @@ Connection Connection::open(const ConnectionOptions& opts, Error& err) {
     Connection conn(raw);
     sqlite3_busy_timeout(conn.db_, static_cast<int>(opts.busy_timeout_ms));
 
-    if (opts.page_size != 0 && !in_memory) {
-        // Takes effect only on a freshly created empty DB; harmless no-op otherwise.
-        (void)conn.exec("PRAGMA page_size = " + std::to_string(opts.page_size) + ";");
-    }
-    if (opts.foreign_keys) {
-        if (auto e = conn.exec("PRAGMA foreign_keys = ON;")) {
-            err = std::move(e);
-            return {};
+    if (opts.read_only) {
+        (void)conn.exec("PRAGMA query_only = ON;");
+    } else {
+        if (opts.page_size != 0 && !in_memory) {
+            // Takes effect only on a freshly created empty DB; harmless no-op otherwise.
+            (void)conn.exec("PRAGMA page_size = " + std::to_string(opts.page_size) + ";");
         }
-    }
-    if (opts.wal && !in_memory) {
-        std::string mode;
-        if (auto e = conn.pragma_text("PRAGMA journal_mode = WAL;", mode)) {
-            err = std::move(e);
-            return {};
+        if (opts.foreign_keys) {
+            if (auto e = conn.exec("PRAGMA foreign_keys = ON;")) {
+                err = std::move(e);
+                return {};
+            }
         }
-        if (auto e = conn.exec("PRAGMA synchronous = NORMAL;")) {
-            err = std::move(e);
-            return {};
+        if (opts.wal && !in_memory) {
+            std::string mode;
+            if (auto e = conn.pragma_text("PRAGMA journal_mode = WAL;", mode)) {
+                err = std::move(e);
+                return {};
+            }
+            if (auto e = conn.exec("PRAGMA synchronous = NORMAL;")) {
+                err = std::move(e);
+                return {};
+            }
+            if (opts.journal_size_limit_bytes > 0) {
+                (void)conn.exec("PRAGMA journal_size_limit = " +
+                                std::to_string(opts.journal_size_limit_bytes) + ";");
+            }
         }
     }
     if (opts.cache_size_kib != 0) {
@@ -176,6 +186,10 @@ Error Connection::checkpoint_wal() const {
 
 std::string Connection::lib_version() {
     return sqlite3_libversion();
+}
+
+int Connection::lib_version_number() {
+    return sqlite3_libversion_number();
 }
 
 bool Connection::supports_jsonb() {

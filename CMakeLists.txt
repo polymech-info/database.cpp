@@ -64,7 +64,8 @@ endif()
 set(PM_DATABASE_LIB_SOURCES
   src/error.cpp
   src/codec.cpp
-  src/store.cpp)
+  src/store.cpp
+  src/write_queue.cpp)
 
 if(PM_DATABASE_BACKEND_MEMORY)
   list(APPEND PM_DATABASE_LIB_SOURCES src/memory_backend.cpp)
@@ -126,7 +127,8 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   add_executable(pm-database
     cli/main.cpp
     cli/selftest.cpp
-    cli/bench.cpp)
+    cli/bench.cpp
+    cli/queue_bench.cpp)
   target_link_libraries(pm-database PRIVATE
     pm-database-lib
     CLI11::CLI11

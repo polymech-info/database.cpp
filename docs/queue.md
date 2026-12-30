@@ -371,3 +371,101 @@ pm-sync/
 **Keep `pm-database` independent of E2EE, user accounts and cloud infrastructure.**
 
 It should remain usable as a standalone embedded database package, including for entirely offline applications. The synchronization layer owns user-specific encryption and key management.
+
+---
+
+# Performance
+
+Measured on Windows NTFS (MSVC 19.52 `/O2 /W4`, C++20) with pinned **SQLite `3.51.3`** (`sqlite3_libversion_number() == 3051003`, containing the WAL-reset corruption fix).
+
+Decision note: **SQLCipher is not used.** Local and sync protection uses per-record libsodium XChaCha20-Poly1305 (`PMVR/v1`) through `pm::database::PayloadCodec`, keeping `pm-database-lib` crypto-free and allowing plaintext + encrypted collections in one database.
+
+## 1. Engine baseline & verified assurances
+
+Engine settings used across all tuned/queue runs:
+- `WAL`, `PRAGMA synchronous = NORMAL`, `PRAGMA page_size = 16384`, `PRAGMA cache_size = -32768` (32 MiB), `PRAGMA mmap_size = 67108864` (64 MiB), `PRAGMA journal_size_limit = 33554432` (32 MiB), `PRAGMA busy_timeout = 5000`.
+- Schema v2 split `record_payloads` table, cached `SQLITE_PREPARE_PERSISTENT` statements, `SQLITE_STATIC` zero-copy binds, non-owning `column_*_view()` reads, and `ORDER BY r.sort_key DESC, r.record_id DESC` index alignment (eliminating `TEMP B-TREE` sorts — cut tail-20 full hydration from `4.54 ms` to `1.93 ms`).
+
+Assurances verified by `pm-database queue-selftest` (77/77 checks) and `tests/test-queue.mjs` (20/20):
+- SQLite `>= 3.51.3` asserted at runtime.
+- **Read-after-write consistency:** 160/160 exact hits across 8 concurrent writer threads + 2 dedicated `SQLITE_OPEN_READONLY` WAL reader connections.
+- **Logical transaction atomicity & `SAVEPOINT` isolation:** conflicting logical transaction in a shared group-commit batch rolls back cleanly without affecting sibling transactions; no caller is acknowledged before outer `COMMIT` succeeds.
+- **Coalescing rules:** 50 rapid `Buffered` progress updates coalesce to the latest value; `Committed` turns never coalesce even when a `coalesce_key` is supplied.
+- **Oversized single records (`> max_batch_bytes`):** 2 MiB record against a 256 KiB batch cap runs solo without deadlock.
+- **Shutdown drain:** 60 `Buffered` writes followed immediately by `shutdown()` persist 60/60 with `0.06–0.09 ms` drain time (zero lost, zero duplicated).
+- **Long-running reader snapshot:** `-wal` retains frames while an open `BEGIN` snapshot exists and truncates cleanly to `0` bytes after snapshot release + checkpoint.
+- **Cross-process concurrent CLI writes:** 2 independent `pm-database.exe` processes writing concurrently to the same WAL DB finish 30/30 with `PRAGMA integrity_check = ok`.
+
+## 2. Critical Windows finding: `wait_for(2ms)` timer-tick trap
+
+An initial `WriteQueue` prototype slept `cv.wait_for(2ms)` before flushing a batch even when `WriteMode::Committed` callers were blocked on `.get()`. On Windows (default `15.625 ms` scheduler quantum), `wait_for(2ms)` actually slept **`15.6 ms` per batch**, collapsing `D-queue-batched-readers` to `519 ops/s` (`write p50 = 15.35 ms`).
+
+**Fix:** `coalesce_window_ms` now sleeps **only** when all queued items are fire-and-forget `WriteMode::Buffered`. Whenever any `Committed` or `Barrier` item is queued, the writer flushes immediately with **zero sleep** (opportunistic group commit: writers arriving while the current `COMMIT` runs naturally accumulate into the very next batch). This raised `D-queue-batched-readers` from `519 ops/s` to **`4,507–7,646 ops/s`** (`8.7×` improvement).
+
+## 3. Contention matrix: Config A / B / C / D (`pm-database queue-bench`)
+
+Identical durability (`WAL` + `synchronous=NORMAL`), 2 concurrent reader threads, mixed inserts (80%) + updates (20%) across `1 KiB`, `16 KiB`, `256 KiB`, and `2 MiB` JSON payloads. Every run reported `0` write errors, `0` `SQLITE_BUSY` errors, `integrity_ok = true`, and `0` retained WAL bytes after checkpoint.
+
+| Scenario | Config | Throughput | Write p50 / p95 / p99 | Read p50 / p95 / p99 | Batches | WAL peak |
+|---|---|---:|---:|---:|---:|---:|
+| **1 producer** (`60` ops, nosync) | A — shared conn | `831 ops/s` (`40.7 MiB/s`) | `0.17 / 0.97 / 24.54 ms` | `0.13 / 0.28 / 14.41 ms` | — | `8.84 MiB` |
+| | B — multi-conn | `2,540 ops/s` (`124.3 MiB/s`) | `0.20 / 0.96 / 4.81 ms` | `0.17 / 0.26 / 0.39 ms` | — | `8.84 MiB` |
+| | C — queue (nobatch) | `1,898 ops/s` (`92.9 MiB/s`) | `0.23 / 1.26 / 5.12 ms` | `0.18 / 0.36 / 0.66 ms` | `60` | `8.84 MiB` |
+| | **D — queue + batch + 2 RO** | **`2,011 ops/s` (`98.4 MiB/s`)** | **`0.27 / 0.96 / 5.23 ms`** | **`0.19 / 0.35 / 0.67 ms`** | **`60`** | **`8.84 MiB`** |
+| **4 producers** (`240` ops, nosync) | A — shared conn | `881 ops/s` (`21.1 MiB/s`) | `0.13 / 0.96 / 27.11 ms` | `0.11 / 0.17 / 5.19 ms` | — | `15.84 MiB` |
+| | B — multi-conn | `2,215 ops/s` (`53.1 MiB/s`) | `0.15 / 0.67 / 26.62 ms` | `0.12 / 0.23 / 0.32 ms` | — | `16.29 MiB` |
+| | C — queue (nobatch) | `2,992 ops/s` (`71.7 MiB/s`) | `0.71 / 1.93 / 28.43 ms` | `0.18 / 0.35 / 0.47 ms` | `240` | `16.15 MiB` |
+| | **D — queue + batch + 2 RO** | **`3,027 ops/s` (`72.5 MiB/s`)** | **`0.64 / 3.48 / 22.44 ms`** | **`0.18 / 0.33 / 0.47 ms`** | **`117`** | **`15.69 MiB`** |
+| **8 producers** (`480` ops, nosync) | A — shared conn | `322–1,372 ops/s` | `0.11 / 0.44 / 33–116 ms` | `0.09 / 0.12 / 0.16 ms` | — | `15.91 MiB` |
+| | B — multi-conn | `1,502–2,268 ops/s` | `0.14 / 2.44 / 44–89 ms` | `0.12 / 0.22 / 0.31 ms` | — | `21.55 MiB` |
+| | C — queue (nobatch) | `2,848 ops/s` (`56.4 MiB/s`) | `0.92 / 17.21 / 33.62 ms` | `0.11 / 0.21 / 0.28 ms` | `480` | `16.01 MiB` |
+| | **D — queue + batch + 2 RO** | **`4,507 ops/s` (`89.2 MiB/s`)** | **`0.62 / 6.80 / 25.74 ms`** | **`0.10 / 0.23 / 0.30 ms`** | **`94`** | **`16.16 MiB`** |
+| **16 producers** (`960` ops, nosync) | A — shared conn | `546 ops/s` (`9.7 MiB/s`) | `0.13 / 0.65 / 148.11 ms` | `0.09 / 0.15 / 0.22 ms` | — | `15.96 MiB` |
+| | B — multi-conn | `1,216 ops/s` (`21.5 MiB/s`) | `0.13 / 0.71 / 150.78 ms` | `0.10 / 0.20 / 0.30 ms` | — | `21.25 MiB` |
+| | C — queue (nobatch) | `3,221 ops/s` (`57.0 MiB/s`) | `2.07 / 23.08 / 31.07 ms` | `0.13 / 0.29 / 0.39 ms` | `960` | `16.10 MiB` |
+| | **D — queue + batch + 2 RO** | **`7,646 ops/s` (`135.4 MiB/s`)** | **`1.03 / 4.92 / 37.62 ms`** | **`0.13 / 0.30 / 0.38 ms`** | **`69`** | **`17.34 MiB`** |
+| **8 producers + outbox** (`--sync`) | A — shared conn | `976 ops/s` (`19.3 MiB/s`) | `0.16 / 1.10 / 114.66 ms` | `0.09 / 0.15 / 0.17 ms` | — | `15.80 MiB` |
+| | B — multi-conn | `993 ops/s` (`19.7 MiB/s`) | `0.25 / 7.23 / 82.97 ms` | `0.14 / 0.29 / 0.49 ms` | — | `21.84 MiB` |
+| | C — queue (nobatch) | `1,624 ops/s` (`32.1 MiB/s`) | `1.87 / 24.51 / 38.58 ms` | `0.16 / 0.36 / 0.61 ms` | `480` | `16.90 MiB` |
+| | **D — queue + batch + 2 RO** | **`3,175 ops/s` (`62.8 MiB/s`)** | **`1.02 / 5.39 / 45.95 ms`** | **`0.14 / 0.31 / 0.41 ms`** | **`95`** | **`18.86 MiB`** |
+
+Key takeaways:
+- At **1 producer**, separating readers (`D`) cuts read p99 latency **21.5×** (`14.41 ms → 0.67 ms`) by keeping WAL reads off the writer mutex during 2 MiB writes.
+- At **16 producers**, `D` delivers **`14.0×`** higher throughput than shared-connection `A` and **`6.3×`** higher than multi-connection `B`, cuts write p99 **4×** (`148–151 ms → 37.6 ms`), and collapses `960` WAL commits into `69` batches (`13.9×` fewer commits).
+- Enabling the current full-payload outbox (`--sync`) still introduces a ~`1.4–2×` write-amplification cost — confirming that reference-based outbox deduplication (Section 3 above) is the next highest-leverage storage optimization.
+
+## 4. Flat files vs. SQLite baselines (`pm-database bench --mode compare`)
+
+**Large JSON (`200` records, `8 × 2 MiB` bulky JSON + `192 × 8 KiB` turns = `17.5 MiB` raw; standalone `nlohmann::json::accept()` CPU cost = `126–140 ms`):**
+
+| Profile | Write | Tail-20 meta | Tail-20 full (2.15 MiB) | Summary query | Payload JSON scan | 4 KiB slice | Disk |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `flat-files` | `232.6 ms` (`75.2 MiB/s`) | `0.14 ms` | `18.38 ms` | n/a | `221.5 ms` | `0.053 ms` | `17.5 MiB` |
+| `sqlite-naive-per-row` (4 KiB, inline, strict JSON, outbox) | `394.0 ms` (`44.4 MiB/s`) | `0.18 ms` | `2.87 ms` | `0.46 ms` | `30.2 ms` | `0.090 ms` | `35.3 MiB` |
+| `sqlite-tuned-text` (16 KiB, mmap, split, batch, outbox) | `152.8 ms` (`114.4 MiB/s`) | `0.18 ms` | `1.93 ms` | `0.33 ms` | `19.1 ms` | `0.039 ms` | `36.8 MiB` |
+| `sqlite-tuned-text-nosync` (no outbox duplication) | **`74.0 ms` (`236.4 MiB/s`)** | **`0.15 ms`** | **`1.53 ms`** | **`0.29 ms`** | `19.1 ms` | **`0.035 ms`** | **`17.8 MiB`** |
+| `sqlite-tuned-jsonb` (with outbox) | `183.1 ms` (`95.5 MiB/s`) | `0.16 ms` | `2.97 ms` | `0.34 ms` | **`8.1 ms`** | n/a | `36.6 MiB` |
+
+**Small turns on Windows NTFS (`1,000 × 4 KiB` = `3.8 MiB` raw):**
+- `flat-files`: `1,428.4 ms` (`2.67 MiB/s`) | `sqlite-naive-per-row`: `261.9 ms` (`14.6 MiB/s`) | `sqlite-tuned-text`: `24.6 ms` (`155.2 MiB/s`, **58× faster**) | `sqlite-tuned-text-nosync`: **`15.2 ms` (`250.5 MiB/s`, 94× faster)**.
+
+## 5. Per-record libsodium encryption (`pm-encryption vault-bench`)
+
+Measured with real `pm-encryption-lib` primitives (`PMVR/v1` `crypto_aead_xchacha20poly1305_ietf` + 50 B overhead + canonical AAD, `PMVA/v1` `crypto_secretstream_xchacha20poly1305`, `PMRK/v1` Argon2id) wired through `pm::database::PayloadCodec`:
+
+- **Pure crypto throughput:**
+  - XChaCha20-Poly1305 `4 KiB`: seal **`388.4 MiB/s`**, open **`540.8 MiB/s`** (`~7–10 µs`/record)
+  - XChaCha20-Poly1305 `2 MiB`: seal **`632.2 MiB/s`**, open **`676.3 MiB/s`**
+  - `crypto_secretstream` `16 MiB` (64 KiB chunks): seal **`576.0 MiB/s`**, open **`586.3 MiB/s`**
+  - Argon2id recovery KDF: `Interactive` **`86.9 ms`**, `Moderate` **`477.0 ms`**
+- **Substitute #1 — `settings_store` (`25` subtrees / `162.9 KiB`, incl. 1,000-row `browser_history`):**
+  - Monolithic `PME1` full-file rewrite: cold load `11.87 ms`, 100× single-field update **`1,380.9 ms`** (`13.8 ms`/edit)
+  - Per-subtree encrypted SQLite (`PMVR`): cold load all 25 = **`0.64 ms`** (`18.5×` faster), 100× per-row `scite` updates = **`14.0 ms`** (**`98.4×` faster**), 100× batched = **`1.1 ms`** (**`1,255×` faster**)
+- **Substitute #2 — `agent_ipc` (`200` live `~512 B` descriptors):**
+  - Flat files: register `181.6 ms` / list `19.76 ms`
+  - Plaintext SQLite: register `49.8 ms` / list `0.95 ms`
+  - Encrypted SQLite (`PMVR`): register **`57.8 ms`** / list **`1.61 ms`** (`+40 µs`/register, `+3.3 µs`/decrypt)
+- **Substitute #3 — `llm_session` (`200` turns, `8 × 2 MiB` bulky = `17.5 MiB`):**
+  - `plain-nosync` vs **`xchacha20-nosync`**: write `95.0 ms` (`184.1 MiB/s`) vs **`135.9 ms` (`128.8 MiB/s`)**, tail-20 full `2.53 ms` vs **`5.41 ms`** (still `3.4×` faster than plaintext flat files), single 2 MiB get `2.59 ms` vs **`4.48 ms`**, DB size `19.25 MiB` vs **`19.25 MiB`**
+  - `plain-sync` vs **`xchacha20-sync`**: write `191.4 ms` (`91.4 MiB/s`) vs **`223.8 ms` (`78.2 MiB/s`, `+17%`)**, DB size `38.25 MiB` vs **`38.25 MiB`**
+

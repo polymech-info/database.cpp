@@ -20,7 +20,17 @@ struct BenchConfig {
     bool strict_json = true;
 };
 
+struct QueueBenchConfig {
+    std::string out_dir;
+    std::size_t producers = 8;
+    std::size_t ops_per_producer = 60;
+    bool queue_sync = false;
+    bool include_large = true;
+};
+
 int run_selftest(const std::filesystem::path& scratch_dir);
 int run_bench(const BenchConfig& cfg);
+int run_queue_selftest(const std::string& scratch_override);
+int run_queue_bench(const QueueBenchConfig& cfg);
 
 } // namespace pm::database::cli

@@ -288,6 +288,23 @@ int main(int argc, char** argv) {
     cmd_bench->add_flag("--no-strict-json", bench_no_strict);
     cmd_bench->add_flag("--encrypt", bench_cfg.encrypt, "Benchmark with opt-in test codec sealing");
 
+    // queue-selftest
+    auto* cmd_qself = app.add_subcommand(
+        "queue-selftest", "Verify WriteQueue assurances (RAW, savepoints, coalescing, oversized, drain, WAL snapshot)");
+    std::string qself_dir;
+    cmd_qself->add_option("--dir", qself_dir);
+
+    // queue-bench
+    auto* cmd_qbench = app.add_subcommand(
+        "queue-bench", "Compare Config A/B/C/D concurrent writers + 2 readers per docs/queue.md");
+    pm::database::cli::QueueBenchConfig qbench_cfg{};
+    cmd_qbench->add_option("--dir", qbench_cfg.out_dir);
+    cmd_qbench->add_option("--producers", qbench_cfg.producers);
+    cmd_qbench->add_option("--ops", qbench_cfg.ops_per_producer);
+    cmd_qbench->add_flag("--sync", qbench_cfg.queue_sync, "Enable outbox queuing during bench");
+    bool qbench_no_large = false;
+    cmd_qbench->add_flag("--no-large", qbench_no_large, "Disable 2 MiB payload in mix");
+
     try {
         app.parse(argc, argv);
     } catch (const CLI::ParseError& e) {
@@ -331,6 +348,15 @@ int main(int argc, char** argv) {
         bench_cfg.queue_sync = !bench_no_sync;
         bench_cfg.strict_json = !bench_no_strict;
         return pm::database::cli::run_bench(bench_cfg);
+    }
+
+    if (*cmd_qself) {
+        return pm::database::cli::run_queue_selftest(qself_dir);
+    }
+
+    if (*cmd_qbench) {
+        qbench_cfg.include_large = !qbench_no_large;
+        return pm::database::cli::run_queue_bench(qbench_cfg);
     }
 
     pm::database::OpenOptions open_opts{};
