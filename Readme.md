@@ -88,9 +88,9 @@ pm-database bench --mode compare --sessions 4 --turns-per-session 50 --large-kib
 
 ## PostgreSQL sync server & CLI (`pm-database pg ...`)
 
-PostgreSQL acts as the central sync source & target (`local/desktop/android SQLite <=> HTTP Sync Server <=> PostgreSQL`) for `settings` subtrees and `llm_session` / `llm_turn` records.
+Desktop and Android clients keep local SQLite and sync over the HTTP server API (`local SQLite <=> HTTP Sync Server`). PostgreSQL sits behind that API. Clients do not link libpq. `PgSyncStore` compiles for the standalone package CLI and for a later in-process agent backend on the server.
 
-- **Compiled automatically when `libpq` is found** (`PM_DATABASE_BACKEND_POSTGRES=ON`, auto-disabled on Android or systems without `libpq`). The generic `SyncTransport` + `sync_replica()` driver (`include/pm/database/sync/{types,transport,replica}.hpp`, `src/sync_driver.cpp`) has zero `libpq` dependency and builds everywhere. `sync_protocol.hpp` remains a compatibility umbrella.
+- **Package CLI default:** top-level `packages/database.cpp` builds set `PM_DATABASE_BACKEND_POSTGRES=ON` and compile `PgSyncStore` when `libpq` is found. Subdirectory consumers (Tanit desktop, Android, llm session-store tests) default this OFF. Android never compiles `PgSyncStore`. The generic `SyncTransport` + `sync_replica()` driver (`include/pm/database/sync/{types,transport,replica}.hpp`, `src/sync_driver.cpp`) has zero `libpq` dependency and builds everywhere. `sync_protocol.hpp` remains a compatibility umbrella.
 - **PostgreSQL schema (`pm_sync_*`, idempotent `pm_sync_schema_migrations`, currently v3):** `pm_sync_vaults`, `pm_sync_devices`, `pm_sync_records`, `pm_sync_changes`, `pm_sync_operations`. Enforces vault-level `FOR UPDATE` monotonic cursors, optimistic `base_revision` checks (`conflict`), native PG `sha256(bytea)` operation idempotency (`deduplicated` / `operation_mismatch`), tombstone non-resurrection (`tombstoned`), account isolation (`forbidden`), device revocation (`revoked`), and `retention_floor` snapshot bootstrap (`cursor_expired`). Snapshot pages reuse a frozen watermark and `snapshot_id` from the first page; interrupted bootstrap resumes from persisted `SnapshotCursor`. Push/pull honor `max_push_bytes` / `max_pull_bytes` (default 8 MiB) and always emit an oversized first record. Transport calls accept cancellation flags and deadlines. Sync failures use typed `SyncErrorCode` internally and strings at the JSON boundary. Optional `pm_sync_vaults.require_encryption` rejects plaintext pushes.
 - **Local vs. Docker PostgreSQL resolution (`scripts/pg-env.mjs`):**
   1. Explicit `--pg-uri` / `PM_PG_URI` / `DATABASE_URL`
@@ -124,6 +124,7 @@ The host links the static library. It does not spawn `pm-database` and it does n
 
 ```cmake
 if(NOT TARGET pm-database-lib)
+  set(PM_DATABASE_BACKEND_POSTGRES OFF CACHE BOOL "Client: local SQLite; sync over HTTP API" FORCE)
   add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/packages/database.cpp
                    ${CMAKE_CURRENT_BINARY_DIR}/pm-database-lib EXCLUDE_FROM_ALL)
 endif()
@@ -136,7 +137,7 @@ The host includes `pm/database/store.hpp` (and optionally `pm/database/sqlite_en
 
 `npm run build:cpp:database` and `npm run test:pm-database` from the repo root exercise this package without building tanit.
 
-Not linked yet into `pm-database-lib`: `pm-encryption-lib`, `pm-vfs-lib`, `packages/llm.cpp`, or Android JNI. PostgreSQL (`PgSyncStore`) compiles into the library when libpq is found.
+Tanit desktop, security, and Android link `pm-database-lib` with the Postgres backend off. `PgSyncStore` compiles into the standalone package library when libpq is found.
 
 ## On the radar
 

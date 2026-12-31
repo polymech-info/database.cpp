@@ -5,11 +5,23 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     VERSION 0.1.0
     DESCRIPTION "PolyMech portable database and sync-replica library (SQLite default backend)"
     LANGUAGES C CXX)
+  set(PM_DATABASE_BACKEND_POSTGRES ON CACHE BOOL
+    "Standalone package CLI may compile PgSyncStore when libpq is available" FORCE)
 endif()
 
 option(PM_DATABASE_BACKEND_SQLITE "Compile the default SQLite backend" ON)
 option(PM_DATABASE_BACKEND_MEMORY "Compile the in-memory reference/test backend" ON)
-option(PM_DATABASE_BACKEND_POSTGRES "Compile the PostgreSQL sync-server store when libpq is available" ON)
+# Desktop and Android clients keep local SQLite and sync over the HTTP server API.
+# libpq / PgSyncStore belong to the standalone package CLI and a future in-process
+# server agent backend. Subdirectory consumers default this OFF.
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+  set(_pm_database_postgres_default ON)
+else()
+  set(_pm_database_postgres_default OFF)
+endif()
+option(PM_DATABASE_BACKEND_POSTGRES
+  "Compile PgSyncStore when libpq is available. Package CLI and server backends only."
+  ${_pm_database_postgres_default})
 set(PM_DATABASE_SQLITE_DIR "" CACHE PATH
   "Optional local directory containing sqlite3.c and sqlite3.h (skips FetchContent download)")
 
@@ -88,6 +100,9 @@ if(PM_DATABASE_BACKEND_SQLITE)
 endif()
 
 set(_PM_POSTGRES_FOUND OFF)
+if(ANDROID AND PM_DATABASE_BACKEND_POSTGRES)
+  message(STATUS "pm-database: Android client build -> PgSyncStore stays off")
+endif()
 if(PM_DATABASE_BACKEND_POSTGRES AND NOT ANDROID)
   if(WIN32 AND NOT DEFINED PostgreSQL_ROOT)
     foreach(_pg_ver 18 17 16 15)
