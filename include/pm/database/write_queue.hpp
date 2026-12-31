@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -30,7 +31,7 @@ enum class WriteMode : std::uint8_t {
 struct WriteQueueOptions {
     /// Queue backpressure limits (separate from batch limits).
     std::size_t max_queued_ops = 256;
-    std::size_t max_queued_bytes = 16U * 1024U * 1024U;
+    std::size_t max_queued_bytes = k_mobile_memory_profile ? (4U * 1024U * 1024U) : (16U * 1024U * 1024U);
     /// Single-transaction group-commit batch limits.
     std::size_t max_batch_ops = 64;
     std::size_t max_batch_bytes = 2U * 1024U * 1024U;
@@ -38,7 +39,7 @@ struct WriteQueueOptions {
     /// Set to 0 to disable waiting (drains immediately ready items only).
     std::uint32_t coalesce_window_ms = 2;
     /// Dedicated SQLITE_OPEN_READONLY connections for concurrent WAL reads.
-    std::size_t reader_connections = 2;
+    std::size_t reader_connections = k_mobile_memory_profile ? 1 : 2;
     /// When true, submit() waits when the queue is at capacity; when false,
     /// returns an immediately-ready future carrying ErrorCode::Busy.
     bool block_when_full = true;
@@ -99,7 +100,11 @@ public:
                                                            std::string coalesce_key = {});
 
     /// Wait until every write submitted before this call is durably committed.
+    /// Returns Ok even if some preceding logical transactions failed.
     Error barrier();
+
+    /// Drain like `barrier()`, then report the first preceding write failure.
+    Error flush_checked();
 
     /// Read paths execute on the dedicated read-only WAL reader pool without
     /// acquiring the writer mutex.
@@ -118,8 +123,54 @@ public:
                              std::span<std::uint8_t> dst,
                              std::size_t& bytes_read_out);
 
-    /// Drain pending writes, run WAL checkpoint on writer, and return status.
+    /// Read-only sync helpers executed on the dedicated WAL reader pool.
+    Error pending_outbox(std::string_view account_id,
+                         std::string_view vault_id,
+                         std::size_t limit,
+                         std::vector<OutboxEntry>& out);
+
+    Error get_cursor(std::string_view account_id,
+                     std::string_view vault_id,
+                     std::uint64_t& cursor_out);
+
+    Error get_snapshot_progress(std::string_view account_id,
+                                std::string_view vault_id,
+                                SnapshotCursor& cursor_out,
+                                bool& found_out);
+
+    Error save_snapshot_progress(std::string_view account_id,
+                                 std::string_view vault_id,
+                                 const SnapshotCursor& cursor);
+
+    Error clear_snapshot_progress(std::string_view account_id,
+                                  std::string_view vault_id);
+
+    /// Mutating sync helpers serialized through the single writer thread so
+    /// background sync runs concurrently with UI/LLM WriteQueue producers
+    /// with zero intra-process SQLITE_BUSY contention.
+    Error ack_outbox(std::string_view account_id,
+                     std::string_view vault_id,
+                     std::string_view operation_id,
+                     std::uint64_t server_revision);
+
+    Error apply_pull_page(std::string_view account_id,
+                          std::string_view vault_id,
+                          std::span<const RemoteChange> changes,
+                          std::uint64_t next_cursor,
+                          bool is_snapshot_bootstrap,
+                          bool persist_cursor,
+                          PullPageResult& out);
+
+    Error delete_record(const DeleteOptions& opts, RecordMeta& out);
+
+    /// Execute an arbitrary writer-side operation serialized on the writer thread.
+    Error exec_on_writer(std::function<Error(RecordStore&)> fn);
+
+    /// Drain pending writes, run WAL TRUNCATE checkpoint on writer, and return status.
     Error checkpoint();
+
+    /// Drain pending writes, then run a PASSIVE WAL checkpoint.
+    Error checkpoint_passive();
 
     /// Drain all queued writes and stop the writer thread cleanly. Idempotent.
     void shutdown();
@@ -136,6 +187,7 @@ private:
         std::size_t approx_bytes = 0;
         std::promise<LogicalTransactionResult> promise;
         bool is_barrier_only = false;
+        std::function<Error(RecordStore&)> writer_fn;
     };
 
     WriteQueue(WriteQueueOptions queue_opts,
@@ -155,11 +207,16 @@ private:
     std::condition_variable cv_not_full_;
     std::deque<Entry> queue_;
     std::size_t queued_bytes_ = 0;
+    std::size_t inflight_bytes_ = 0;
     bool stopping_ = false;
     bool stopped_ = false;
+    bool preceding_write_failed_ = false;
+    Error preceding_write_error_{};
     WriteQueueStats stats_{};
 
     std::thread writer_thread_;
+    std::condition_variable cv_stopped_;
+    std::mutex shutdown_mutex_;
 };
 
 } // namespace pm::database

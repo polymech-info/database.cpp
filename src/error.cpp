@@ -1,4 +1,5 @@
 #include "pm/database/error.hpp"
+#include "pm/database/sync/types.hpp"
 #include "pm/database/types.hpp"
 
 namespace pm::database {
@@ -22,11 +23,15 @@ const char* error_code_name(ErrorCode code) noexcept {
     case ErrorCode::EncryptionRequired: return "encryption_required";
     case ErrorCode::DecryptionFailed: return "decryption_failed";
     case ErrorCode::Busy: return "busy";
+    case ErrorCode::Locked: return "locked";
+    case ErrorCode::Cancelled: return "cancelled";
+    case ErrorCode::DeadlineExceeded: return "deadline_exceeded";
     case ErrorCode::Corrupt: return "corrupt";
     case ErrorCode::MigrationFailed: return "migration_failed";
     case ErrorCode::BackendUnavailable: return "backend_unavailable";
     case ErrorCode::IoError: return "io_error";
     case ErrorCode::InjectedFault: return "injected_fault";
+    case ErrorCode::Superseded: return "superseded";
     }
     return "unknown";
 }
@@ -69,6 +74,72 @@ const char* record_encoding_name(RecordEncoding encoding) noexcept {
     case RecordEncoding::Encrypted: return "encrypted";
     }
     return "unknown";
+}
+
+SyncErrorCode parse_sync_error_code(std::string_view code) noexcept {
+    if (code.empty() || code == "ok")
+        return SyncErrorCode::Ok;
+    if (code == "forbidden")
+        return SyncErrorCode::Forbidden;
+    if (code == "revoked")
+        return SyncErrorCode::Revoked;
+    if (code == "unauthorized")
+        return SyncErrorCode::Unauthorized;
+    if (code == "token_expired")
+        return SyncErrorCode::TokenExpired;
+    if (code == "conflict")
+        return SyncErrorCode::Conflict;
+    if (code == "tombstoned")
+        return SyncErrorCode::Tombstoned;
+    if (code == "operation_mismatch")
+        return SyncErrorCode::OperationMismatch;
+    if (code == "cursor_expired")
+        return SyncErrorCode::CursorExpired;
+    if (code == "encryption_required")
+        return SyncErrorCode::EncryptionRequired;
+    if (code == "snapshot_mismatch")
+        return SyncErrorCode::SnapshotMismatch;
+    if (code == "cancelled")
+        return SyncErrorCode::Cancelled;
+    if (code == "deadline_exceeded")
+        return SyncErrorCode::DeadlineExceeded;
+    return SyncErrorCode::Error;
+}
+
+const char* sync_error_code_name(SyncErrorCode code) noexcept {
+    switch (code) {
+    case SyncErrorCode::Ok: return "ok";
+    case SyncErrorCode::Forbidden: return "forbidden";
+    case SyncErrorCode::Revoked: return "revoked";
+    case SyncErrorCode::Unauthorized: return "unauthorized";
+    case SyncErrorCode::TokenExpired: return "token_expired";
+    case SyncErrorCode::Conflict: return "conflict";
+    case SyncErrorCode::Tombstoned: return "tombstoned";
+    case SyncErrorCode::OperationMismatch: return "operation_mismatch";
+    case SyncErrorCode::CursorExpired: return "cursor_expired";
+    case SyncErrorCode::EncryptionRequired: return "encryption_required";
+    case SyncErrorCode::SnapshotMismatch: return "snapshot_mismatch";
+    case SyncErrorCode::Cancelled: return "cancelled";
+    case SyncErrorCode::DeadlineExceeded: return "deadline_exceeded";
+    case SyncErrorCode::Error: return "error";
+    }
+    return "error";
+}
+
+void normalize_sync_push_result(SyncPushResult& out) {
+    if (out.error_code.empty())
+        out.error_code = out.ok ? "ok" : sync_error_code_name(out.error == SyncErrorCode::Ok ? SyncErrorCode::Error : out.error);
+    out.error = out.ok ? SyncErrorCode::Ok : parse_sync_error_code(out.error_code);
+}
+
+void normalize_sync_pull_result(SyncPullResult& out) {
+    if (out.error_code.empty())
+        out.error_code = out.ok ? "ok" : sync_error_code_name(out.error == SyncErrorCode::Ok ? SyncErrorCode::Error : out.error);
+    out.error = out.ok ? SyncErrorCode::Ok : parse_sync_error_code(out.error_code);
+}
+
+std::string make_snapshot_id(std::string_view vault_id, std::uint64_t watermark) {
+    return std::string(vault_id) + ":" + std::to_string(watermark);
 }
 
 } // namespace pm::database

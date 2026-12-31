@@ -13,6 +13,7 @@ constexpr SocketHandle k_invalid_socket = INVALID_SOCKET;
 #include <netdb.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 using SocketHandle = int;
 constexpr SocketHandle k_invalid_socket = -1;
@@ -99,6 +100,7 @@ std::string to_lower_ascii(std::string_view s) {
 
 struct ParsedHttpMessage {
     std::string start_line;
+    std::string authorization;
     std::string body;
     std::size_t content_length = 0;
 };
@@ -138,13 +140,16 @@ bool read_http_message(SocketHandle s, ParsedHttpMessage& out) {
         const std::size_t colon = line.find(':');
         if (colon != std::string_view::npos) {
             const std::string key = to_lower_ascii(line.substr(0, colon));
+            std::size_t vpos = colon + 1;
+            while (vpos < line.size() && (line[vpos] == ' ' || line[vpos] == '\t'))
+                ++vpos;
+            const std::string_view val = line.substr(vpos);
             if (key == "content-length") {
-                std::size_t vpos = colon + 1;
-                while (vpos < line.size() && (line[vpos] == ' ' || line[vpos] == '\t'))
-                    ++vpos;
                 out.content_length = static_cast<std::size_t>(
-                    std::strtoull(std::string(line.substr(vpos)).c_str(), nullptr, 10));
+                    std::strtoull(std::string(val).c_str(), nullptr, 10));
                 has_content_length = true;
+            } else if (key == "authorization") {
+                out.authorization = std::string(val);
             }
         }
         pos = (next == headers.size()) ? next : (next + 2);
@@ -177,12 +182,24 @@ const char* http_reason(int status) noexcept {
     switch (status) {
     case 200: return "OK";
     case 400: return "Bad Request";
+    case 401: return "Unauthorized";
     case 403: return "Forbidden";
     case 404: return "Not Found";
     case 409: return "Conflict";
     case 500: return "Internal Server Error";
     default:  return "OK";
     }
+}
+
+std::string extract_bearer_token(std::string_view auth_header) {
+    if (auth_header.size() <= 7)
+        return {};
+    if (to_lower_ascii(auth_header.substr(0, 7)) != "bearer ")
+        return {};
+    std::size_t pos = 7;
+    while (pos < auth_header.size() && (auth_header[pos] == ' ' || auth_header[pos] == '\t'))
+        ++pos;
+    return std::string(auth_header.substr(pos));
 }
 
 json remote_change_to_json(const RemoteChange& c) {
@@ -338,10 +355,15 @@ Error HttpSyncClient::request_json(std::string_view method,
                                    std::string_view path,
                                    const json* body,
                                    int& status_out,
-                                   json& resp_out) {
+                                   json& resp_out,
+                                   const SyncCall* call) {
     ensure_sockets_init();
     status_out = 0;
     resp_out = json::object();
+    if (call) {
+        if (auto e = call->check())
+            return e;
+    }
 
     addrinfo hints{};
     hints.ai_family = AF_INET;
@@ -358,6 +380,26 @@ Error HttpSyncClient::request_json(std::string_view method,
         freeaddrinfo(res);
         return Error::make(ErrorCode::IoError, "failed to create client socket");
     }
+    if (call) {
+        const std::uint32_t timeout_ms = call->remaining_timeout_ms();
+        if (timeout_ms > 0) {
+#ifdef _WIN32
+            const DWORD tv = timeout_ms;
+            (void)setsockopt(sock.fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+            (void)setsockopt(sock.fd, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+#else
+            timeval tv{};
+            tv.tv_sec = static_cast<time_t>(timeout_ms / 1000);
+            tv.tv_usec = static_cast<suseconds_t>((timeout_ms % 1000) * 1000);
+            (void)setsockopt(sock.fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            (void)setsockopt(sock.fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
+        }
+        if (auto e = call->check()) {
+            freeaddrinfo(res);
+            return e;
+        }
+    }
     if (::connect(sock.fd, res->ai_addr, static_cast<int>(res->ai_addrlen)) != 0) {
         freeaddrinfo(res);
         return Error::make(ErrorCode::IoError,
@@ -368,8 +410,10 @@ Error HttpSyncClient::request_json(std::string_view method,
     const std::string payload = body ? body->dump() : std::string{};
     std::ostringstream req;
     req << method << " " << path << " HTTP/1.1\r\n"
-        << "Host: " << endpoint_.host << ":" << endpoint_.port << "\r\n"
-        << "Content-Type: application/json\r\n"
+        << "Host: " << endpoint_.host << ":" << endpoint_.port << "\r\n";
+    if (!endpoint_.bearer_token.empty())
+        req << "Authorization: Bearer " << endpoint_.bearer_token << "\r\n";
+    req << "Content-Type: application/json\r\n"
         << "Content-Length: " << payload.size() << "\r\n"
         << "Connection: close\r\n\r\n";
     const std::string head = req.str();
@@ -486,8 +530,67 @@ Error HttpSyncClient::advance_retention_floor(std::string_view owner_account,
     return Error::ok();
 }
 
-Error HttpSyncClient::push_op(const SyncPushRequest& req, SyncPushResult& out) {
+Error HttpSyncClient::issue_device_token(std::string_view owner_account,
+                                         std::string_view vault_id,
+                                         std::string_view device_id,
+                                         std::string_view raw_token,
+                                         std::int64_t expires_ms) {
+    json body{
+        {"account_id", std::string(owner_account)},
+        {"vault_id", std::string(vault_id)},
+        {"device_id", std::string(device_id)},
+        {"token", std::string(raw_token)},
+        {"expires_ms", expires_ms},
+    };
+    int status = 0;
+    json resp;
+    if (auto e = request_json("POST", "/v1/vaults/tokens", &body, status, resp))
+        return e;
+    if (status != 200 || !resp.value("ok", false))
+        return Error::make(ErrorCode::IoError, resp.value("error", std::string("issue_device_token failed")));
+    return Error::ok();
+}
+
+Error HttpSyncClient::put_recovery_package(std::string_view owner_account,
+                                           std::string_view vault_id,
+                                           std::span<const std::uint8_t> pkg) {
+    json body{
+        {"account_id", std::string(owner_account)},
+        {"vault_id", std::string(vault_id)},
+        {"recovery_package_b64", base64_encode(pkg)},
+    };
+    int status = 0;
+    json resp;
+    if (auto e = request_json("POST", "/v1/vaults/recovery", &body, status, resp))
+        return e;
+    if (status != 200 || !resp.value("ok", false))
+        return Error::make(ErrorCode::IoError, resp.value("error", std::string("put_recovery_package failed")));
+    return Error::ok();
+}
+
+Error HttpSyncClient::get_recovery_package(std::string_view owner_account,
+                                           std::string_view vault_id,
+                                           std::vector<std::uint8_t>& out) {
+    out.clear();
+    json body{
+        {"account_id", std::string(owner_account)},
+        {"vault_id", std::string(vault_id)},
+    };
+    int status = 0;
+    json resp;
+    if (auto e = request_json("POST", "/v1/vaults/recovery/get", &body, status, resp))
+        return e;
+    if (status != 200 || !resp.value("ok", false))
+        return Error::make(ErrorCode::IoError, resp.value("error", std::string("get_recovery_package failed")));
+    if (!base64_decode(resp.value("recovery_package_b64", std::string{}), out))
+        return Error::make(ErrorCode::MalformedJson, "invalid recovery_package_b64");
+    return Error::ok();
+}
+
+Error HttpSyncClient::push_op(const SyncPushRequest& req, const SyncCall& call, SyncPushResult& out) {
     out = {};
+    if (auto e = call.check())
+        return e;
     json body{
         {"account_id", req.account_id},
         {"vault_id", req.vault_id},
@@ -508,7 +611,7 @@ Error HttpSyncClient::push_op(const SyncPushRequest& req, SyncPushResult& out) {
     };
     int status = 0;
     json resp;
-    if (auto e = request_json("POST", "/v1/sync/push", &body, status, resp))
+    if (auto e = request_json("POST", "/v1/sync/push", &body, status, resp, &call))
         return e;
     out.ok = resp.value("ok", false);
     out.error_code = resp.value("error_code", out.ok ? std::string("ok") : std::string("error"));
@@ -516,6 +619,7 @@ Error HttpSyncClient::push_op(const SyncPushRequest& req, SyncPushResult& out) {
     out.server_revision = resp.value("server_revision", std::uint64_t{0});
     out.change_cursor = resp.value("change_cursor", std::uint64_t{0});
     out.deduplicated = resp.value("deduplicated", false);
+    normalize_sync_push_result(out);
     return Error::ok();
 }
 
@@ -524,18 +628,22 @@ Error HttpSyncClient::pull_since(std::string_view account_id,
                                  std::string_view device_id,
                                  std::uint64_t after_cursor,
                                  std::size_t limit,
+                                 const SyncCall& call,
                                  SyncPullResult& out) {
     out = {};
+    if (auto e = call.check())
+        return e;
     json body{
         {"account_id", std::string(account_id)},
         {"vault_id", std::string(vault_id)},
         {"device_id", std::string(device_id)},
         {"after_cursor", after_cursor},
         {"limit", limit},
+        {"max_bytes", call.max_bytes},
     };
     int status = 0;
     json resp;
-    if (auto e = request_json("POST", "/v1/sync/pull", &body, status, resp))
+    if (auto e = request_json("POST", "/v1/sync/pull", &body, status, resp, &call))
         return e;
     out.ok = resp.value("ok", false);
     out.error_code = resp.value("error_code", out.ok ? std::string("ok") : std::string("error"));
@@ -551,6 +659,7 @@ Error HttpSyncClient::pull_since(std::string_view account_id,
             out.changes.push_back(std::move(ch));
         }
     }
+    normalize_sync_pull_result(out);
     return Error::ok();
 }
 
@@ -558,19 +667,25 @@ Error HttpSyncClient::pull_snapshot(std::string_view account_id,
                                     std::string_view vault_id,
                                     std::string_view device_id,
                                     std::size_t limit,
-                                    std::string_view after_record_id,
+                                    SnapshotCursor& cursor,
+                                    const SyncCall& call,
                                     SyncPullResult& out) {
     out = {};
+    if (auto e = call.check())
+        return e;
     json body{
         {"account_id", std::string(account_id)},
         {"vault_id", std::string(vault_id)},
         {"device_id", std::string(device_id)},
         {"limit", limit},
-        {"after_record_id", std::string(after_record_id)},
+        {"after_record_id", cursor.after_record_id},
+        {"watermark", cursor.watermark},
+        {"snapshot_id", cursor.snapshot_id},
+        {"max_bytes", call.max_bytes},
     };
     int status = 0;
     json resp;
-    if (auto e = request_json("POST", "/v1/sync/snapshot", &body, status, resp))
+    if (auto e = request_json("POST", "/v1/sync/snapshot", &body, status, resp, &call))
         return e;
     out.ok = resp.value("ok", false);
     out.error_code = resp.value("error_code", out.ok ? std::string("ok") : std::string("error"));
@@ -578,6 +693,10 @@ Error HttpSyncClient::pull_snapshot(std::string_view account_id,
     out.next_cursor = resp.value("next_cursor", std::uint64_t{0});
     out.has_more = resp.value("has_more", false);
     out.is_snapshot = true;
+    cursor.watermark = resp.value("watermark", out.next_cursor);
+    cursor.snapshot_id = resp.value("snapshot_id", cursor.snapshot_id);
+    cursor.after_record_id = resp.value("after_record_id", cursor.after_record_id);
+    out.snapshot = cursor;
     if (resp.contains("changes") && resp["changes"].is_array()) {
         for (const auto& item : resp["changes"]) {
             RemoteChange ch{};
@@ -586,6 +705,7 @@ Error HttpSyncClient::pull_snapshot(std::string_view account_id,
             out.changes.push_back(std::move(ch));
         }
     }
+    normalize_sync_pull_result(out);
     return Error::ok();
 }
 
@@ -597,10 +717,72 @@ Error HttpSyncClient::pull_snapshot(std::string_view account_id,
 
 struct PgHttpServer::Impl {
     std::shared_ptr<PgSyncStore> store;
+    HttpServerAuthConfig auth;
     std::atomic<bool> running{false};
     SocketHandle listen_fd = k_invalid_socket;
     std::uint16_t bound_port = 0;
     std::thread accept_thread;
+
+    bool check_admin_auth(const ParsedHttpMessage& msg, int& status, json& resp) const {
+        if (!auth.require_bearer_auth)
+            return true;
+        const std::string bearer = extract_bearer_token(msg.authorization);
+        if (bearer.empty() || auth.admin_token.empty() || bearer != auth.admin_token) {
+            status = 401;
+            resp = {{"ok", false}, {"error_code", "unauthorized"}, {"error", "valid admin bearer token required"}};
+            return false;
+        }
+        return true;
+    }
+
+    bool check_device_auth(const ParsedHttpMessage& msg,
+                           const json& body,
+                           int& status,
+                           json& resp) const {
+        if (!auth.require_bearer_auth)
+            return true;
+        const std::string bearer = extract_bearer_token(msg.authorization);
+        if (bearer.empty()) {
+            status = 401;
+            resp = {{"ok", false}, {"error_code", "unauthorized"}, {"error", "missing Authorization: Bearer token"}};
+            return false;
+        }
+        SyncAuthPrincipal principal{};
+        std::string auth_err;
+        if (auth.custom_verifier) {
+            if (!auth.custom_verifier(bearer, principal, auth_err)) {
+                if (auth_err.empty())
+                    auth_err = "unauthorized";
+                status = (auth_err == "revoked" || auth_err == "forbidden") ? 403 : 401;
+                resp = {{"ok", false}, {"error_code", auth_err}, {"error", "bearer authentication failed"}};
+                return false;
+            }
+        } else {
+            if (auto e = store->verify_device_token(bearer, principal, auth_err)) {
+                status = 500;
+                resp = {{"ok", false}, {"error_code", error_code_name(e.code)}, {"error", e.message}};
+                return false;
+            }
+            if (!auth_err.empty()) {
+                status = (auth_err == "revoked") ? 403 : 401;
+                resp = {{"ok", false}, {"error_code", auth_err}, {"error", "device token " + auth_err}};
+                return false;
+            }
+        }
+
+        const std::string req_acct = body.value("account_id", std::string{});
+        const std::string req_vault = body.value("vault_id", std::string{});
+        const std::string req_dev = body.value("device_id", std::string{});
+        if (principal.account_id != req_acct ||
+            (!principal.vault_id.empty() && principal.vault_id != req_vault) ||
+            principal.device_id != req_dev) {
+            status = 403;
+            resp = {{"ok", false}, {"error_code", "forbidden"},
+                    {"error", "bearer token principal does not match request scope"}};
+            return false;
+        }
+        return true;
+    }
 
     void handle_connection(SocketHandle raw_fd) {
         ScopedSocket client(raw_fd);
@@ -649,175 +831,248 @@ struct PgHttpServer::Impl {
                     };
                 }
             } else if (method == "POST" && path == "/v1/vaults") {
-                auto e = store->create_vault(body.value("account_id", std::string{}),
-                                             body.value("vault_id", std::string{}),
-                                             body.value("device_id", std::string{}));
-                if (e) {
-                    status = (e.code == ErrorCode::AccountScopeMismatch) ? 403 : 400;
-                    resp = {{"ok", false}, {"error_code", error_code_name(e.code)}, {"error", e.message}};
-                } else {
-                    resp = {{"ok", true}};
-                }
-            } else if (method == "POST" && path == "/v1/vaults/devices/approve") {
-                auto e = store->approve_device(body.value("account_id", std::string{}),
-                                               body.value("vault_id", std::string{}),
-                                               body.value("device_id", std::string{}));
-                if (e) {
-                    status = (e.code == ErrorCode::AccountScopeMismatch) ? 403 : 400;
-                    resp = {{"ok", false}, {"error_code", error_code_name(e.code)}, {"error", e.message}};
-                } else {
-                    resp = {{"ok", true}};
-                }
-            } else if (method == "POST" && path == "/v1/vaults/devices/revoke") {
-                auto e = store->revoke_device(body.value("account_id", std::string{}),
-                                              body.value("vault_id", std::string{}),
-                                              body.value("device_id", std::string{}),
-                                              body.value("new_epoch", std::uint32_t{0}));
-                if (e) {
-                    status = (e.code == ErrorCode::AccountScopeMismatch) ? 403 : 400;
-                    resp = {{"ok", false}, {"error_code", error_code_name(e.code)}, {"error", e.message}};
-                } else {
-                    resp = {{"ok", true}};
-                }
-            } else if (method == "POST" && path == "/v1/vaults/retention") {
-                auto e = store->advance_retention_floor(body.value("account_id", std::string{}),
-                                                        body.value("vault_id", std::string{}),
-                                                        body.value("retention_floor", std::uint64_t{0}));
-                if (e) {
-                    status = (e.code == ErrorCode::AccountScopeMismatch) ? 403 : 400;
-                    resp = {{"ok", false}, {"error_code", error_code_name(e.code)}, {"error", e.message}};
-                } else {
-                    resp = {{"ok", true}};
-                }
-            } else if (method == "POST" && path == "/v1/sync/push") {
-                SyncPushRequest req{
-                    .account_id = body.value("account_id", std::string{}),
-                    .vault_id = body.value("vault_id", std::string{}),
-                    .device_id = body.value("device_id", std::string{}),
-                    .operation_id = body.value("operation_id", std::string{}),
-                    .record_id = body.value("record_id", std::string{}),
-                    .collection = body.value("collection", std::string{}),
-                    .parent_id = body.value("parent_id", std::string{}),
-                    .sort_key = body.value("sort_key", std::int64_t{0}),
-                    .base_revision = body.value("base_revision", std::uint64_t{0}),
-                    .key_epoch = body.value("key_epoch", std::uint32_t{0}),
-                    .action = static_cast<RecordAction>(body.value("action", 1)),
-                    .encoding = static_cast<RecordEncoding>(body.value("encoding", 0)),
-                    .payload_is_json = body.value("payload_is_json", true),
-                    .summary_json = body.value("summary_json", std::string{}),
-                    .updated_ms = body.value("updated_ms", std::int64_t{0}),
-                };
-                if (!base64_decode(body.value("wire_payload_b64", std::string{}), req.wire_payload)) {
-                    status = 400;
-                    resp = {{"ok", false}, {"error_code", "bad_base64"}, {"error", "invalid wire_payload_b64"}};
-                } else {
-                    SyncPushResult pres{};
-                    if (auto e = store->push_op(req, pres)) {
-                        status = 500;
+                if (check_admin_auth(msg, status, resp)) {
+                    auto e = store->create_vault(body.value("account_id", std::string{}),
+                                                 body.value("vault_id", std::string{}),
+                                                 body.value("device_id", std::string{}));
+                    if (e) {
+                        status = (e.code == ErrorCode::AccountScopeMismatch) ? 403 : 400;
                         resp = {{"ok", false}, {"error_code", error_code_name(e.code)}, {"error", e.message}};
                     } else {
-                        if (!pres.ok) {
-                            if (pres.error_code == "forbidden" || pres.error_code == "revoked")
-                                status = 403;
-                            else if (pres.error_code == "conflict" || pres.error_code == "tombstoned" ||
-                                     pres.error_code == "operation_mismatch")
-                                status = 409;
+                        resp = {{"ok", true}};
+                    }
+                }
+            } else if (method == "POST" && path == "/v1/vaults/devices/approve") {
+                if (check_admin_auth(msg, status, resp)) {
+                    auto e = store->approve_device(body.value("account_id", std::string{}),
+                                                   body.value("vault_id", std::string{}),
+                                                   body.value("device_id", std::string{}));
+                    if (e) {
+                        status = (e.code == ErrorCode::AccountScopeMismatch) ? 403 : 400;
+                        resp = {{"ok", false}, {"error_code", error_code_name(e.code)}, {"error", e.message}};
+                    } else {
+                        resp = {{"ok", true}};
+                    }
+                }
+            } else if (method == "POST" && path == "/v1/vaults/devices/revoke") {
+                if (check_admin_auth(msg, status, resp)) {
+                    auto e = store->revoke_device(body.value("account_id", std::string{}),
+                                                  body.value("vault_id", std::string{}),
+                                                  body.value("device_id", std::string{}),
+                                                  body.value("new_epoch", std::uint32_t{0}));
+                    if (e) {
+                        status = (e.code == ErrorCode::AccountScopeMismatch) ? 403 : 400;
+                        resp = {{"ok", false}, {"error_code", error_code_name(e.code)}, {"error", e.message}};
+                    } else {
+                        resp = {{"ok", true}};
+                    }
+                }
+            } else if (method == "POST" && path == "/v1/vaults/retention") {
+                if (check_admin_auth(msg, status, resp)) {
+                    auto e = store->advance_retention_floor(body.value("account_id", std::string{}),
+                                                            body.value("vault_id", std::string{}),
+                                                            body.value("retention_floor", std::uint64_t{0}));
+                    if (e) {
+                        status = (e.code == ErrorCode::AccountScopeMismatch) ? 403 : 400;
+                        resp = {{"ok", false}, {"error_code", error_code_name(e.code)}, {"error", e.message}};
+                    } else {
+                        resp = {{"ok", true}};
+                    }
+                }
+            } else if (method == "POST" && path == "/v1/vaults/tokens") {
+                if (check_admin_auth(msg, status, resp)) {
+                    auto e = store->issue_device_token(body.value("account_id", std::string{}),
+                                                       body.value("vault_id", std::string{}),
+                                                       body.value("device_id", std::string{}),
+                                                       body.value("token", std::string{}),
+                                                       body.value("expires_ms", std::int64_t{0}));
+                    if (e) {
+                        status = (e.code == ErrorCode::AccountScopeMismatch) ? 403 : 400;
+                        resp = {{"ok", false}, {"error_code", error_code_name(e.code)}, {"error", e.message}};
+                    } else {
+                        resp = {{"ok", true}};
+                    }
+                }
+            } else if (method == "POST" && path == "/v1/vaults/recovery") {
+                if (check_admin_auth(msg, status, resp)) {
+                    std::vector<std::uint8_t> pkg;
+                    if (!base64_decode(body.value("recovery_package_b64", std::string{}), pkg)) {
+                        status = 400;
+                        resp = {{"ok", false}, {"error_code", "bad_base64"}, {"error", "invalid recovery_package_b64"}};
+                    } else {
+                        auto e = store->put_recovery_package(body.value("account_id", std::string{}),
+                                                             body.value("vault_id", std::string{}),
+                                                             pkg);
+                        if (e) {
+                            status = (e.code == ErrorCode::AccountScopeMismatch) ? 403 : 400;
+                            resp = {{"ok", false}, {"error_code", error_code_name(e.code)}, {"error", e.message}};
+                        } else {
+                            resp = {{"ok", true}};
                         }
-                        resp = {
-                            {"ok", pres.ok},
-                            {"error_code", pres.error_code},
-                            {"error", pres.error_message},
-                            {"server_revision", pres.server_revision},
-                            {"change_cursor", pres.change_cursor},
-                            {"deduplicated", pres.deduplicated},
-                        };
+                    }
+                }
+            } else if (method == "POST" && path == "/v1/vaults/recovery/get") {
+                if (check_admin_auth(msg, status, resp)) {
+                    std::vector<std::uint8_t> pkg;
+                    auto e = store->get_recovery_package(body.value("account_id", std::string{}),
+                                                         body.value("vault_id", std::string{}),
+                                                         pkg);
+                    if (e) {
+                        status = (e.code == ErrorCode::AccountScopeMismatch) ? 403 : 404;
+                        resp = {{"ok", false}, {"error_code", error_code_name(e.code)}, {"error", e.message}};
+                    } else {
+                        resp = {{"ok", true}, {"recovery_package_b64", base64_encode(pkg)}};
+                    }
+                }
+            } else if (method == "POST" && path == "/v1/sync/push") {
+                if (check_device_auth(msg, body, status, resp)) {
+                    SyncPushRequest req{
+                        .account_id = body.value("account_id", std::string{}),
+                        .vault_id = body.value("vault_id", std::string{}),
+                        .device_id = body.value("device_id", std::string{}),
+                        .operation_id = body.value("operation_id", std::string{}),
+                        .record_id = body.value("record_id", std::string{}),
+                        .collection = body.value("collection", std::string{}),
+                        .parent_id = body.value("parent_id", std::string{}),
+                        .sort_key = body.value("sort_key", std::int64_t{0}),
+                        .base_revision = body.value("base_revision", std::uint64_t{0}),
+                        .key_epoch = body.value("key_epoch", std::uint32_t{0}),
+                        .action = static_cast<RecordAction>(body.value("action", 1)),
+                        .encoding = static_cast<RecordEncoding>(body.value("encoding", 0)),
+                        .payload_is_json = body.value("payload_is_json", true),
+                        .summary_json = body.value("summary_json", std::string{}),
+                        .updated_ms = body.value("updated_ms", std::int64_t{0}),
+                    };
+                    if (!base64_decode(body.value("wire_payload_b64", std::string{}), req.wire_payload)) {
+                        status = 400;
+                        resp = {{"ok", false}, {"error_code", "bad_base64"}, {"error", "invalid wire_payload_b64"}};
+                    } else {
+                        SyncPushResult pres{};
+                        if (auto e = store->push_op(req, pres)) {
+                            status = 500;
+                            resp = {{"ok", false}, {"error_code", error_code_name(e.code)}, {"error", e.message}};
+                        } else {
+                            if (!pres.ok) {
+                                if (pres.error_code == "forbidden" || pres.error_code == "revoked")
+                                    status = 403;
+                                else if (pres.error_code == "conflict" || pres.error_code == "tombstoned" ||
+                                         pres.error_code == "operation_mismatch")
+                                    status = 409;
+                            }
+                            resp = {
+                                {"ok", pres.ok},
+                                {"error_code", pres.error_code},
+                                {"error", pres.error_message},
+                                {"server_revision", pres.server_revision},
+                                {"change_cursor", pres.change_cursor},
+                                {"deduplicated", pres.deduplicated},
+                            };
+                        }
                     }
                 }
             } else if (method == "POST" && path == "/v1/sync/pull") {
-                SyncPullResult pr{};
-                if (auto e = store->pull_since(body.value("account_id", std::string{}),
-                                               body.value("vault_id", std::string{}),
-                                               body.value("device_id", std::string{}),
-                                               body.value("after_cursor", std::uint64_t{0}),
-                                               body.value("limit", std::size_t{200}),
-                                               pr)) {
-                    status = 500;
-                    resp = {{"ok", false}, {"error_code", error_code_name(e.code)}, {"error", e.message}};
-                } else {
-                    if (!pr.ok && (pr.error_code == "forbidden" || pr.error_code == "revoked"))
-                        status = 403;
-                    json changes = json::array();
-                    for (const auto& ch : pr.changes)
-                        changes.push_back(remote_change_to_json(ch));
-                    resp = {
-                        {"ok", pr.ok},
-                        {"error_code", pr.error_code},
-                        {"error", pr.error_message},
-                        {"next_cursor", pr.next_cursor},
-                        {"has_more", pr.has_more},
-                        {"is_snapshot", pr.is_snapshot},
-                        {"changes", std::move(changes)},
-                    };
+                if (check_device_auth(msg, body, status, resp)) {
+                    SyncPullResult pr{};
+                    SyncCall call{.max_bytes = body.value("max_bytes", std::size_t{0})};
+                    if (auto e = store->pull_since(body.value("account_id", std::string{}),
+                                                   body.value("vault_id", std::string{}),
+                                                   body.value("device_id", std::string{}),
+                                                   body.value("after_cursor", std::uint64_t{0}),
+                                                   body.value("limit", std::size_t{200}),
+                                                   call,
+                                                   pr)) {
+                        status = 500;
+                        resp = {{"ok", false}, {"error_code", error_code_name(e.code)}, {"error", e.message}};
+                    } else {
+                        if (!pr.ok && (pr.error_code == "forbidden" || pr.error_code == "revoked"))
+                            status = 403;
+                        json changes = json::array();
+                        for (const auto& ch : pr.changes)
+                            changes.push_back(remote_change_to_json(ch));
+                        resp = {
+                            {"ok", pr.ok},
+                            {"error_code", pr.error_code},
+                            {"error", pr.error_message},
+                            {"next_cursor", pr.next_cursor},
+                            {"has_more", pr.has_more},
+                            {"is_snapshot", pr.is_snapshot},
+                            {"changes", std::move(changes)},
+                        };
+                    }
                 }
             } else if (method == "POST" && path == "/v1/sync/snapshot") {
-                SyncPullResult pr{};
-                if (auto e = store->pull_snapshot(body.value("account_id", std::string{}),
-                                                  body.value("vault_id", std::string{}),
-                                                  body.value("device_id", std::string{}),
-                                                  body.value("limit", std::size_t{200}),
-                                                  body.value("after_record_id", std::string{}),
-                                                  pr)) {
-                    status = 500;
-                    resp = {{"ok", false}, {"error_code", error_code_name(e.code)}, {"error", e.message}};
-                } else {
-                    if (!pr.ok && (pr.error_code == "forbidden" || pr.error_code == "revoked"))
-                        status = 403;
-                    json changes = json::array();
-                    for (const auto& ch : pr.changes)
-                        changes.push_back(remote_change_to_json(ch));
-                    resp = {
-                        {"ok", pr.ok},
-                        {"error_code", pr.error_code},
-                        {"error", pr.error_message},
-                        {"next_cursor", pr.next_cursor},
-                        {"has_more", pr.has_more},
-                        {"is_snapshot", true},
-                        {"changes", std::move(changes)},
+                if (check_device_auth(msg, body, status, resp)) {
+                    SyncPullResult pr{};
+                    SnapshotCursor cursor{
+                        .watermark = body.value("watermark", std::uint64_t{0}),
+                        .after_record_id = body.value("after_record_id", std::string{}),
+                        .snapshot_id = body.value("snapshot_id", std::string{}),
                     };
+                    SyncCall call{.max_bytes = body.value("max_bytes", std::size_t{0})};
+                    if (auto e = store->pull_snapshot(body.value("account_id", std::string{}),
+                                                      body.value("vault_id", std::string{}),
+                                                      body.value("device_id", std::string{}),
+                                                      body.value("limit", std::size_t{200}),
+                                                      cursor,
+                                                      call,
+                                                      pr)) {
+                        status = 500;
+                        resp = {{"ok", false}, {"error_code", error_code_name(e.code)}, {"error", e.message}};
+                    } else {
+                        if (!pr.ok && (pr.error_code == "forbidden" || pr.error_code == "revoked"))
+                            status = 403;
+                        json changes = json::array();
+                        for (const auto& ch : pr.changes)
+                            changes.push_back(remote_change_to_json(ch));
+                        resp = {
+                            {"ok", pr.ok},
+                            {"error_code", pr.error_code},
+                            {"error", pr.error_message},
+                            {"next_cursor", pr.next_cursor},
+                            {"has_more", pr.has_more},
+                            {"is_snapshot", true},
+                            {"watermark", cursor.watermark},
+                            {"snapshot_id", cursor.snapshot_id},
+                            {"after_record_id", cursor.after_record_id},
+                            {"changes", std::move(changes)},
+                        };
+                    }
                 }
             } else if (method == "POST" && path == "/v1/sync/query") {
-                std::vector<PgStoredRecordView> rows;
-                if (auto e = store->query_records(body.value("account_id", std::string{}),
-                                                  body.value("vault_id", std::string{}),
-                                                  body.value("collection", std::string{}),
-                                                  body.value("limit", std::size_t{100}),
-                                                  body.value("include_payload", false),
-                                                  rows)) {
-                    status = 400;
-                    resp = {{"ok", false}, {"error_code", error_code_name(e.code)}, {"error", e.message}};
-                } else {
-                    json arr = json::array();
-                    for (const auto& r : rows) {
-                        json item{
-                            {"account_id", r.account_id},
-                            {"vault_id", r.vault_id},
-                            {"collection", r.collection},
-                            {"record_id", r.record_id},
-                            {"parent_id", r.parent_id},
-                            {"sort_key", r.sort_key},
-                            {"server_revision", r.server_revision},
-                            {"key_epoch", r.key_epoch},
-                            {"action", record_action_name(r.action)},
-                            {"encoding", record_encoding_name(r.encoding)},
-                            {"operation_id", r.operation_id},
-                            {"summary_json", r.summary_json},
-                            {"updated_ms", r.updated_ms},
-                        };
-                        if (body.value("include_payload", false))
-                            item["wire_payload_b64"] = base64_encode(r.wire_payload);
-                        arr.push_back(std::move(item));
+                if (check_admin_auth(msg, status, resp)) {
+                    std::vector<PgStoredRecordView> rows;
+                    if (auto e = store->query_records(body.value("account_id", std::string{}),
+                                                      body.value("vault_id", std::string{}),
+                                                      body.value("collection", std::string{}),
+                                                      body.value("limit", std::size_t{100}),
+                                                      body.value("include_payload", false),
+                                                      rows)) {
+                        status = 400;
+                        resp = {{"ok", false}, {"error_code", error_code_name(e.code)}, {"error", e.message}};
+                    } else {
+                        json arr = json::array();
+                        for (const auto& r : rows) {
+                            json item{
+                                {"account_id", r.account_id},
+                                {"vault_id", r.vault_id},
+                                {"collection", r.collection},
+                                {"record_id", r.record_id},
+                                {"parent_id", r.parent_id},
+                                {"sort_key", r.sort_key},
+                                {"server_revision", r.server_revision},
+                                {"key_epoch", r.key_epoch},
+                                {"action", record_action_name(r.action)},
+                                {"encoding", record_encoding_name(r.encoding)},
+                                {"operation_id", r.operation_id},
+                                {"summary_json", r.summary_json},
+                                {"updated_ms", r.updated_ms},
+                            };
+                            if (body.value("include_payload", false))
+                                item["wire_payload_b64"] = base64_encode(r.wire_payload);
+                            arr.push_back(std::move(item));
+                        }
+                        resp = {{"ok", true}, {"count", rows.size()}, {"records", std::move(arr)}};
                     }
-                    resp = {{"ok", true}, {"count", rows.size()}, {"records", std::move(arr)}};
                 }
             } else {
                 status = 404;
@@ -837,9 +1092,10 @@ struct PgHttpServer::Impl {
     }
 };
 
-PgHttpServer::PgHttpServer(std::shared_ptr<PgSyncStore> store)
+PgHttpServer::PgHttpServer(std::shared_ptr<PgSyncStore> store, HttpServerAuthConfig auth)
     : impl_(std::make_unique<Impl>()) {
     impl_->store = std::move(store);
+    impl_->auth = std::move(auth);
 }
 
 PgHttpServer::~PgHttpServer() { stop(); }

@@ -209,6 +209,8 @@ private:
         }
         if (opts.encrypt && (!codec_ || !codec_->is_encrypting()))
             return Error::make(ErrorCode::EncryptionRequired, "encrypt=true requires an encrypting PayloadCodec");
+        if (opts_.require_encryption && !opts.encrypt)
+            return Error::make(ErrorCode::EncryptionRequired, "private vault requires encrypted writes");
 
         const RecordKey key{opts.account_id, opts.vault_id, opts.record_id};
         auto it = records_.find(key);
@@ -238,6 +240,8 @@ private:
             };
             if (auto e = codec_->seal(ctx, payload, stored_bytes))
                 return e;
+            if (stored_bytes.size() > opts_.limits.max_wire_bytes())
+                return Error::make(ErrorCode::PayloadTooLarge, "sealed payload exceeds max_wire_bytes");
         } else {
             stored_bytes.assign(payload.begin(), payload.end());
         }
@@ -285,11 +289,15 @@ private:
                 .operation_id = op_id,
                 .record_id = opts.record_id,
                 .collection = opts.collection,
+                .parent_id = opts.parent_id,
+                .sort_key = opts.sort_key,
                 .base_revision = base_rev,
                 .local_revision = next_row.meta.local_revision,
                 .key_epoch = opts.key_epoch,
                 .action = RecordAction::Upsert,
                 .encoding = enc,
+                .payload_is_json = opts.payload_is_json,
+                .summary_json = opts.summary_json,
                 .wire_payload = std::move(stored_bytes),
                 .attempts = 0,
                 .created_ms = ts,
@@ -317,6 +325,8 @@ public:
         }
         if (opts.encrypt && (!codec_ || !codec_->is_encrypting()))
             return Error::make(ErrorCode::EncryptionRequired, "encrypt=true requires an encrypting PayloadCodec");
+        if (opts_.require_encryption && !opts.encrypt)
+            return Error::make(ErrorCode::EncryptionRequired, "private vault requires encrypted writes");
 
         std::lock_guard lock(mutex_);
         const RecordKey key{opts.account_id, opts.vault_id, opts.record_id};
@@ -376,11 +386,15 @@ public:
                 .operation_id = op_id,
                 .record_id = opts.record_id,
                 .collection = opts.collection,
+                .parent_id = {},
+                .sort_key = 0,
                 .base_revision = base_rev,
                 .local_revision = next_row.meta.local_revision,
                 .key_epoch = opts.key_epoch,
                 .action = RecordAction::Tombstone,
                 .encoding = enc,
+                .payload_is_json = false,
+                .summary_json = {},
                 .wire_payload = std::move(wire),
                 .attempts = 0,
                 .created_ms = ts,
@@ -498,12 +512,50 @@ public:
         if (it == outbox_.end())
             return Error::make(ErrorCode::NotFound, "outbox operation not found");
 
-        const RecordKey rk{std::string(account_id), std::string(vault_id), it->record_id};
+        const std::string record_id = it->record_id;
+        const RecordKey rk{std::string(account_id), std::string(vault_id), record_id};
         auto rit = records_.find(rk);
         if (rit != records_.end() && rit->second.meta.server_revision < server_revision) {
             rit->second.meta.server_revision = server_revision;
         }
         outbox_.erase(it);
+
+        for (auto& entry : outbox_) {
+            if (entry.account_id != account_id || entry.vault_id != vault_id || entry.record_id != record_id)
+                continue;
+            if (entry.base_revision >= server_revision)
+                continue;
+            if (entry.encoding == RecordEncoding::Plaintext) {
+                entry.base_revision = server_revision;
+                continue;
+            }
+            if (!codec_ || !codec_->is_encrypting())
+                return Error::make(ErrorCode::EncryptionRequired,
+                                   "cannot reseal encrypted outbox without encrypting codec");
+            const CodecContext open_ctx{
+                .account_id = entry.account_id,
+                .vault_id = entry.vault_id,
+                .record_id = entry.record_id,
+                .operation_id = entry.operation_id,
+                .key_epoch = entry.key_epoch,
+                .action = entry.action,
+                .base_revision = entry.base_revision,
+            };
+            std::vector<std::uint8_t> plain;
+            if (auto e = codec_->open(open_ctx, entry.wire_payload, plain))
+                return e;
+            CodecContext seal_ctx = open_ctx;
+            seal_ctx.base_revision = server_revision;
+            std::vector<std::uint8_t> sealed;
+            if (auto e = codec_->seal(seal_ctx, plain, sealed))
+                return e;
+            entry.base_revision = server_revision;
+            entry.wire_payload = sealed;
+            if (rit != records_.end() && rit->second.last_operation_id == entry.operation_id) {
+                rit->second.stored_payload = std::move(sealed);
+                rit->second.meta.base_revision = server_revision;
+            }
+        }
         return Error::ok();
     }
 
@@ -516,11 +568,38 @@ public:
         return Error::ok();
     }
 
+    Error get_snapshot_progress(std::string_view account_id,
+                                std::string_view vault_id,
+                                SnapshotCursor& cursor_out,
+                                bool& found_out) override {
+        std::lock_guard lock(mutex_);
+        auto it = snapshots_.find(ScopeKey{std::string(account_id), std::string(vault_id)});
+        found_out = it != snapshots_.end();
+        cursor_out = found_out ? it->second : SnapshotCursor{};
+        return Error::ok();
+    }
+
+    Error save_snapshot_progress(std::string_view account_id,
+                                 std::string_view vault_id,
+                                 const SnapshotCursor& cursor) override {
+        std::lock_guard lock(mutex_);
+        snapshots_[ScopeKey{std::string(account_id), std::string(vault_id)}] = cursor;
+        return Error::ok();
+    }
+
+    Error clear_snapshot_progress(std::string_view account_id,
+                                  std::string_view vault_id) override {
+        std::lock_guard lock(mutex_);
+        snapshots_.erase(ScopeKey{std::string(account_id), std::string(vault_id)});
+        return Error::ok();
+    }
+
     Error apply_pull_page(std::string_view account_id,
                           std::string_view vault_id,
                           std::span<const RemoteChange> changes,
                           std::uint64_t next_cursor,
                           bool is_snapshot_bootstrap,
+                          bool persist_cursor,
                           PullPageResult& out) override {
         out = {};
         if (changes.size() > opts_.limits.max_batch_size)
@@ -529,7 +608,7 @@ public:
         std::lock_guard lock(mutex_);
         const ScopeKey sk{std::string(account_id), std::string(vault_id)};
         const std::uint64_t current_cursor = cursors_.contains(sk) ? cursors_[sk] : 0;
-        if (!is_snapshot_bootstrap && next_cursor < current_cursor)
+        if (!is_snapshot_bootstrap && persist_cursor && next_cursor < current_cursor)
             return Error::make(ErrorCode::Conflict, "pull cursor regression detected");
 
         // Transactional staging copy: commit only if every change verifies cleanly.
@@ -541,8 +620,8 @@ public:
             const auto& ch = changes[idx];
             if (ch.account_id != account_id || ch.vault_id != vault_id)
                 return Error::make(ErrorCode::AccountScopeMismatch, "remote change crosses account or vault boundary");
-            if (ch.wire_payload.size() > opts_.limits.max_payload_bytes)
-                return Error::make(ErrorCode::PayloadTooLarge, "remote payload exceeds max_payload_bytes");
+            if (ch.wire_payload.size() > opts_.limits.max_wire_bytes())
+                return Error::make(ErrorCode::PayloadTooLarge, "remote payload exceeds max_wire_bytes");
 
             std::vector<std::uint8_t> verified_plain;
             if (ch.encoding == RecordEncoding::Encrypted) {
@@ -618,7 +697,8 @@ public:
         }
 
         records_ = std::move(staged_records);
-        cursors_[sk] = next_cursor;
+        if (persist_cursor)
+            cursors_[sk] = next_cursor;
         out = staged_result;
         return Error::ok();
     }
@@ -638,7 +718,7 @@ public:
             .backend_version = "0.1.0",
             .json_mode = "text",
             .payload_layout = "memory",
-            .schema_version = 3,
+            .schema_version = 5,
             .wal_enabled = false,
             .jsonb_supported = false,
             .fts5_supported = false,
@@ -684,6 +764,7 @@ private:
     std::map<RecordKey, StoredRow> records_;
     std::vector<OutboxEntry> outbox_;
     std::map<ScopeKey, std::uint64_t> cursors_;
+    std::map<ScopeKey, SnapshotCursor> snapshots_;
     std::uint64_t next_seq_ = 0;
     FaultPoint fault_ = FaultPoint::None;
 };

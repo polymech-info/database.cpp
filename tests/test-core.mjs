@@ -18,7 +18,7 @@ try {
   c.assert(init.status === 0 && init.json?.ok === true, 'init creates sqlite db');
   c.assert(init.json?.health?.wal_enabled === true, 'WAL enabled');
   c.assert(init.json?.health?.integrity_ok === true, 'integrity check ok');
-  c.assert(init.json?.health?.schema_version === 3, 'schema migrated to v3');
+  c.assert(init.json?.health?.schema_version === 5, 'schema migrated to v5');
 
   // Put plaintext JSON record
   const put = run([

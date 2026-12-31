@@ -383,16 +383,20 @@ Decision note: **SQLCipher is not used.** Local and sync protection uses per-rec
 ## 1. Engine baseline & verified assurances
 
 Engine settings used across all tuned/queue runs:
-- `WAL`, `PRAGMA synchronous = NORMAL`, `PRAGMA page_size = 16384`, `PRAGMA cache_size = -32768` (32 MiB), `PRAGMA mmap_size = 67108864` (64 MiB), `PRAGMA journal_size_limit = 33554432` (32 MiB), `PRAGMA busy_timeout = 5000`.
+- `WAL` (activation verified), `PRAGMA synchronous = NORMAL` by default (`Durability::Full` selects `FULL`), `PRAGMA page_size = 16384`, `PRAGMA cache_size = -32768` (32 MiB), `PRAGMA mmap_size = 67108864` (64 MiB), `PRAGMA journal_size_limit = 33554432` (32 MiB), `PRAGMA busy_timeout = 5000`.
 - Schema v2 split `record_payloads` table, cached `SQLITE_PREPARE_PERSISTENT` statements, `SQLITE_STATIC` zero-copy binds, non-owning `column_*_view()` reads, and `ORDER BY r.sort_key DESC, r.record_id DESC` index alignment (eliminating `TEMP B-TREE` sorts — cut tail-20 full hydration from `4.54 ms` to `1.93 ms`).
 
-Assurances verified by `pm-database queue-selftest` (77/77 checks) and `tests/test-queue.mjs` (20/20):
+Assurances verified by `pm-database queue-selftest` (103/103 checks) and `tests/test-queue.mjs` (20/20):
 - SQLite `>= 3.51.3` asserted at runtime.
+- **Failed `COMMIT` recovery:** a deferred foreign-key violation leaves the connection inside the transaction; `rollback()` restores autocommit and a later `BEGIN IMMEDIATE` succeeds.
+- **Concurrent migrations:** two writable openers serialize on `BEGIN IMMEDIATE`, both reach schema v5, and a read-only opener reports the same `schema_migrations` version.
+- **Snapshot bootstrap progress:** `sync_snapshots` persists `snapshot_id` / watermark / `after_record_id` without advancing `sync_cursors`. `checkpoint_passive()` succeeds.
 - **Read-after-write consistency:** 160/160 exact hits across 8 concurrent writer threads + 2 dedicated `SQLITE_OPEN_READONLY` WAL reader connections.
 - **Logical transaction atomicity & `SAVEPOINT` isolation:** conflicting logical transaction in a shared group-commit batch rolls back cleanly without affecting sibling transactions; no caller is acknowledged before outer `COMMIT` succeeds.
-- **Coalescing rules:** 50 rapid `Buffered` progress updates coalesce to the latest value; `Committed` turns never coalesce even when a `coalesce_key` is supplied.
+- **Coalescing rules:** 50 rapid `Buffered` progress updates coalesce to the latest value; `Committed` turns never coalesce even when a `coalesce_key` is supplied. Coalesce only replaces the immediately preceding compatible `Buffered` entry and never jumps across a `Committed` or `Barrier` write.
 - **Oversized single records (`> max_batch_bytes`):** 2 MiB record against a 256 KiB batch cap runs solo without deadlock.
-- **Shutdown drain:** 60 `Buffered` writes followed immediately by `shutdown()` persist 60/60 with `0.06–0.09 ms` drain time (zero lost, zero duplicated).
+- **Shutdown drain:** 60 `Buffered` writes followed immediately by `shutdown()` persist 60/60 with `0.06–0.09 ms` drain time (zero lost, zero duplicated). Concurrent `shutdown()` calls join once.
+- **`flush_checked()`:** drain still succeeds via `barrier()`, then reports a preceding logical transaction failure.
 - **Long-running reader snapshot:** `-wal` retains frames while an open `BEGIN` snapshot exists and truncates cleanly to `0` bytes after snapshot release + checkpoint.
 - **Cross-process concurrent CLI writes:** 2 independent `pm-database.exe` processes writing concurrently to the same WAL DB finish 30/30 with `PRAGMA integrity_check = ok`.
 

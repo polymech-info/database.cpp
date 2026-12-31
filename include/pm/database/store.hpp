@@ -2,6 +2,7 @@
 
 #include "pm/database/codec.hpp"
 #include "pm/database/error.hpp"
+#include "pm/database/sync/types.hpp"
 #include "pm/database/types.hpp"
 
 #include <cstdint>
@@ -94,23 +95,40 @@ public:
                              std::string_view vault_id,
                              std::uint64_t& cursor_out) = 0;
 
+    /// Load interrupted snapshot-bootstrap progress. `found_out` is false when none is stored.
+    virtual Error get_snapshot_progress(std::string_view account_id,
+                                        std::string_view vault_id,
+                                        SnapshotCursor& cursor_out,
+                                        bool& found_out) = 0;
+
+    virtual Error save_snapshot_progress(std::string_view account_id,
+                                         std::string_view vault_id,
+                                         const SnapshotCursor& cursor) = 0;
+
+    virtual Error clear_snapshot_progress(std::string_view account_id,
+                                          std::string_view vault_id) = 0;
+
     /**
-     * Apply one remote sync page and advance the cursor atomically.
-     * On any authentication/codec/validation/fault failure, rolls back the
-     * entire page and leaves the cursor unchanged. Never enqueues imported
-     * changes into the outbox.
+     * Apply one remote sync page. When `persist_cursor` is true, advance the
+     * cursor in the same transaction. Snapshot bootstrap pages pass
+     * `persist_cursor=false` until the last page so an interrupted bootstrap
+     * cannot look finished. On any authentication/codec/validation/fault
+     * failure, rolls back the entire page and leaves the cursor unchanged.
+     * Never enqueues imported changes into the outbox.
      */
     virtual Error apply_pull_page(std::string_view account_id,
                                   std::string_view vault_id,
                                   std::span<const RemoteChange> changes,
                                   std::uint64_t next_cursor,
                                   bool is_snapshot_bootstrap,
+                                  bool persist_cursor,
                                   PullPageResult& out) = 0;
 
     virtual Error explain_query(const QueryOptions& opts,
                                 std::vector<QueryPlanRow>& out) = 0;
 
     virtual Error checkpoint() = 0;
+    virtual Error checkpoint_passive() { return checkpoint(); }
     virtual Error health(HealthReport& out) = 0;
 
     /// Deterministic fault-injection hook for crash/rollback tests.

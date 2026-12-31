@@ -300,7 +300,7 @@ void run_backend_suite(BackendKind kind,
 
         store->set_fault_point(FaultPoint::MidPullBatch);
         PullPageResult pr{};
-        auto ef = store->apply_pull_page("acct-a", "v1", page, 12, false, pr);
+        auto ef = store->apply_pull_page("acct-a", "v1", page, 12, false, true, pr);
         std::uint64_t cursor_after_fault = 99;
         (void)store->get_cursor("acct-a", "v1", cursor_after_fault);
         Record ghost{};
@@ -309,7 +309,7 @@ void run_backend_suite(BackendKind kind,
                   label + ":mid_pull_fault_rolls_back", ef.message);
 
         // Retry cleanly: succeeds and does NOT re-enqueue into outbox
-        auto okp = store->apply_pull_page("acct-a", "v1", page, 12, false, pr);
+        auto okp = store->apply_pull_page("acct-a", "v1", page, 12, false, true, pr);
         std::uint64_t cursor_after_ok = 0;
         (void)store->get_cursor("acct-a", "v1", cursor_after_ok);
         std::vector<OutboxEntry> ob_after_pull;
@@ -361,7 +361,7 @@ void run_backend_suite(BackendKind kind,
             .updated_ms = 2000,
         };
         PullPageResult pr{};
-        auto ep = store->apply_pull_page("acct-a", "v1", std::span(&stale_remote, 1), 13, false, pr);
+        auto ep = store->apply_pull_page("acct-a", "v1", std::span(&stale_remote, 1), 13, false, true, pr);
         log.check(!ep && pr.rejected_tombstoned == 1 && pr.applied == 0,
                   label + ":remote_reject_resurrect", ep.message);
     }
@@ -386,7 +386,7 @@ void run_backend_suite(BackendKind kind,
             .wire_payload = as_bytes(R"({"text":"cross"})"),
         };
         PullPageResult pr{};
-        auto ex = store->apply_pull_page("acct-a", "v1", std::span(&cross, 1), 14, false, pr);
+        auto ex = store->apply_pull_page("acct-a", "v1", std::span(&cross, 1), 14, false, true, pr);
         log.check(ex.code == ErrorCode::AccountScopeMismatch, label + ":account_isolation_pull", ex.message);
     }
 
@@ -470,6 +470,17 @@ void run_backend_suite(BackendKind kind,
                                     ob2[1].wire_payload != sec_v1_wire &&
                                     !contains_marker(ob2[1].wire_payload, marker2);
             log.check(cow_enc_ok, label + ":encrypted_outbox_copy_on_overwrite", ep2.message);
+
+            auto ea1 = enc_store->ack_outbox("acct-a", "v1", "op-sec-1", 1);
+            std::vector<OutboxEntry> ob_reseal;
+            (void)enc_store->pending_outbox("acct-a", "v1", 10, ob_reseal);
+            Record resealed{};
+            auto er_reseal = enc_store->get_record("acct-a", "v1", "sec-1", true, resealed);
+            const bool reseal_ok = !ea1 && ob_reseal.size() == 1 &&
+                                   ob_reseal[0].operation_id == "op-sec-2" &&
+                                   ob_reseal[0].base_revision == 1 &&
+                                   !er_reseal && contains_marker(resealed.payload, marker2);
+            log.check(reseal_ok, label + ":encrypted_consecutive_ack_reseals_remaining", ea1.message);
 
             // Slice read on encrypted record must fail closed
             std::array<std::uint8_t, 8> enc_slice{};
@@ -620,7 +631,7 @@ void run_backend_suite(BackendKind kind,
             .updated_ms = 2000,
         };
         PullPageResult pr{};
-        auto ep_rem = store->apply_pull_page(cow_acct, cow_vault, std::span(&remote, 1), 1, false, pr);
+        auto ep_rem = store->apply_pull_page(cow_acct, cow_vault, std::span(&remote, 1), 1, false, true, pr);
         std::vector<OutboxEntry> ob4;
         auto eo4 = store->pending_outbox(cow_acct, cow_vault, 20, ob4);
         bool pull_preserved = false;
@@ -630,6 +641,100 @@ void run_backend_suite(BackendKind kind,
         }
         log.check(!ep_loc && !ep_rem && !eo4 && pr.applied == 1 && pull_preserved,
                   label + ":outbox_cow_preserves_local_on_pull", ep_rem.message);
+    }
+
+    // 11. Outbox metadata snapshot survives a later overwrite of the live record
+    {
+        RecordMeta mm{};
+        auto e1 = store->put_record(
+            PutOptions{
+                .account_id = "acct-a",
+                .vault_id = "v1",
+                .collection = "turn",
+                .record_id = "meta-snap",
+                .parent_id = "session-a",
+                .sort_key = 7,
+                .operation_id = "op-meta-1",
+                .summary_json = R"({"title":"first"})",
+            },
+            as_bytes(R"({"v":1})"),
+            mm);
+        auto e2 = store->put_record(
+            PutOptions{
+                .account_id = "acct-a",
+                .vault_id = "v1",
+                .collection = "turn",
+                .record_id = "meta-snap",
+                .parent_id = "session-b",
+                .sort_key = 99,
+                .operation_id = "op-meta-2",
+                .summary_json = R"({"title":"second"})",
+            },
+            as_bytes(R"({"v":2})"),
+            mm);
+        std::vector<OutboxEntry> ob;
+        auto eo = store->pending_outbox("acct-a", "v1", 50, ob);
+        const OutboxEntry* first = nullptr;
+        for (const auto& entry : ob) {
+            if (entry.operation_id == "op-meta-1")
+                first = &entry;
+        }
+        log.check(!e1 && !e2 && !eo && first && first->parent_id == "session-a" &&
+                      first->sort_key == 7 && first->summary_json == R"({"title":"first"})",
+                  label + ":outbox_snapshots_metadata_at_enqueue", eo.message);
+    }
+
+    // 12. Snapshot bootstrap must not persist the cursor until the last page
+    {
+        RemoteChange snap_row{
+            .account_id = "acct-a",
+            .vault_id = "v1",
+            .collection = "turn",
+            .record_id = "snap-partial",
+            .operation_id = "op-snap-partial",
+            .server_revision = 1,
+            .cursor = 40,
+            .action = RecordAction::Upsert,
+            .encoding = RecordEncoding::Plaintext,
+            .payload_is_json = true,
+            .wire_payload = as_bytes(R"({"snap":true})"),
+            .updated_ms = 3000,
+        };
+        PullPageResult pr{};
+        auto ep = store->apply_pull_page("acct-a", "v1", std::span(&snap_row, 1), 40, true, false, pr);
+        std::uint64_t cursor = 99;
+        (void)store->get_cursor("acct-a", "v1", cursor);
+        Record got{};
+        auto eg = store->get_record("acct-a", "v1", "snap-partial", false, got);
+        log.check(!ep && !eg && cursor != 40, label + ":incomplete_snapshot_does_not_persist_cursor", ep.message);
+
+        auto done = store->apply_pull_page("acct-a", "v1", {}, 40, true, true, pr);
+        (void)store->get_cursor("acct-a", "v1", cursor);
+        log.check(!done && cursor == 40, label + ":completed_snapshot_persists_watermark", done.message);
+    }
+
+    // 13. Private-vault require_encryption rejects plaintext writes
+    {
+        OpenOptions priv = opts;
+        priv.require_encryption = true;
+        if (!priv.path.empty() && priv.path != ":memory:")
+            priv.path += ".priv.db";
+        Error e_open;
+        auto priv_store = open_store(priv, make_test_keyed_codec("priv-key"), e_open);
+        RecordMeta pm{};
+        auto denied = priv_store ? priv_store->put_record(
+                                       PutOptions{
+                                           .account_id = "acct-a",
+                                           .vault_id = "v1",
+                                           .collection = "turn",
+                                           .record_id = "priv-1",
+                                           .operation_id = "op-priv-1",
+                                       },
+                                       as_bytes(R"({"plain":true})"),
+                                       pm)
+                                 : e_open;
+        log.check(denied.code == ErrorCode::EncryptionRequired,
+                  label + ":require_encryption_rejects_plaintext", denied.message);
     }
 }
 

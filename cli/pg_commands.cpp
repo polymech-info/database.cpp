@@ -4,6 +4,7 @@
 #include "pm/database/codec.hpp"
 #include "pm/database/store.hpp"
 #include "pm/database/sync_protocol.hpp"
+#include "pm/database/write_queue.hpp"
 #if PM_DATABASE_HAS_POSTGRES
 #include "pm/database/pg_sync_store.hpp"
 #endif
@@ -16,6 +17,7 @@
 #include <csignal>
 #include <cstring>
 #include <filesystem>
+#include <future>
 #include <iostream>
 #include <string>
 #include <thread>
@@ -531,6 +533,447 @@ int run_pg_selftest_impl(const std::string& pg_uri, const std::filesystem::path&
               "pg_concurrent_4_device_http_push_40_ops_monotonic_cursors");
     }
 
+    // -----------------------------------------------------------------------
+    // Scenario D: live WriteQueue producers + concurrent background HTTP sync
+    // -----------------------------------------------------------------------
+    {
+        const std::string vault_wq = "vault-wq-" + run_tag;
+        check(!http_client.create_vault(acct_a, vault_wq, "dev-desktop"), "create_write_queue_vault");
+        check(!http_client.approve_device(acct_a, vault_wq, "dev-android"), "approve_write_queue_android");
+
+        Error wq_err;
+        auto wq = WriteQueue::open(
+            OpenOptions{.backend = BackendKind::Sqlite, .path = scratch / "queue-desktop.db"},
+            WriteQueueOptions{}, make_passthrough_codec(), wq_err);
+        check(!wq_err && wq != nullptr, "open_write_queue_desktop", wq_err.message);
+
+        if (wq) {
+            auto seed_fut = wq->put_record_async(
+                PutOptions{
+                    .account_id = acct_a, .vault_id = vault_wq, .collection = "llm_session",
+                    .record_id = "sess-wq", .sort_key = 1, .operation_id = "op-wq-sess-0",
+                },
+                as_bytes(R"({"id":"sess-wq","title":"queue-seed","turns":0})"));
+            auto seed_res = seed_fut.get();
+            check(!seed_res.error, "write_queue_seed_session_header", seed_res.error.message);
+
+            std::atomic<bool> producers_done{false};
+            std::atomic<int> producer_ok{0};
+            std::atomic<int> reader_ok{0};
+            std::atomic<int> sync_ok{0};
+            std::atomic<int> sync_fail{0};
+
+            std::thread syncer([&]() {
+                HttpSyncClient cli(HttpEndpoint{.host = "127.0.0.1", .port = port});
+                while (!producers_done.load()) {
+                    SyncReplicaReport r{};
+                    auto e = sync_replica(*wq, cli,
+                                          {.account_id = acct_a, .vault_id = vault_wq,
+                                           .device_id = "dev-desktop", .push_limit = 64,
+                                           .pull_page_size = 50},
+                                          r);
+                    if (e)
+                        sync_fail.fetch_add(1);
+                    else
+                        sync_ok.fetch_add(1);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                for (int i = 0; i < 8; ++i) {
+                    SyncReplicaReport r{};
+                    auto e = sync_replica(*wq, cli,
+                                          {.account_id = acct_a, .vault_id = vault_wq,
+                                           .device_id = "dev-desktop"},
+                                          r);
+                    if (e)
+                        sync_fail.fetch_add(1);
+                    else
+                        sync_ok.fetch_add(1);
+                }
+            });
+
+            std::thread reader([&]() {
+                while (!producers_done.load()) {
+                    std::vector<Record> rows;
+                    if (!wq->query_records({.account_id = acct_a, .vault_id = vault_wq,
+                                            .collection = "llm_turn", .limit = 20},
+                                           rows)) {
+                        reader_ok.fetch_add(1);
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+            });
+
+            std::vector<std::thread> producers;
+            for (int p = 0; p < 4; ++p) {
+                producers.emplace_back([&, p]() {
+                    for (int i = 0; i < 20; ++i) {
+                        const std::string rid = "wq-turn-" + std::to_string(p) + "-" + std::to_string(i);
+                        auto fut = wq->put_record_async(
+                            PutOptions{
+                                .account_id = acct_a, .vault_id = vault_wq, .collection = "llm_turn",
+                                .record_id = rid, .parent_id = "sess-wq",
+                                .sort_key = p * 100 + i,
+                                .operation_id = "op-" + rid,
+                            },
+                            as_bytes(json{{"p", p}, {"i", i}, {"text", "queued turn"}}.dump()));
+                        auto res = fut.get();
+                        if (!res.error)
+                            producer_ok.fetch_add(1);
+                    }
+                });
+            }
+            producers.emplace_back([&]() {
+                for (int i = 1; i <= 12; ++i) {
+                    auto fut = wq->put_record_async(
+                        PutOptions{
+                            .account_id = acct_a, .vault_id = vault_wq, .collection = "llm_session",
+                            .record_id = "sess-wq", .sort_key = 1,
+                            .operation_id = "op-wq-sess-" + std::to_string(i),
+                        },
+                        as_bytes(json{{"id", "sess-wq"}, {"title", "queue-live-" + std::to_string(i)},
+                                      {"turns", i}}
+                                     .dump()));
+                    auto res = fut.get();
+                    if (!res.error)
+                        producer_ok.fetch_add(1);
+                }
+            });
+
+            for (auto& t : producers)
+                t.join();
+            producers_done.store(true);
+            reader.join();
+            syncer.join();
+            (void)wq->barrier();
+
+            std::vector<OutboxEntry> leftover;
+            (void)wq->pending_outbox(acct_a, vault_wq, 500, leftover);
+            Record live_header{};
+            (void)wq->get_record(acct_a, vault_wq, "sess-wq", true, live_header);
+            check(producer_ok.load() == 92 && leftover.empty() && sync_fail.load() == 0 &&
+                      reader_ok.load() > 0 &&
+                      as_string(live_header.payload).find("queue-live-12") != std::string::npos,
+                  "write_queue_concurrent_producers_and_background_sync",
+                  "producers=" + std::to_string(producer_ok.load()) +
+                      " leftover=" + std::to_string(leftover.size()) +
+                      " sync_fail=" + std::to_string(sync_fail.load()));
+
+            auto android_wq = open_local("android-wq.db", make_passthrough_codec());
+            SyncReplicaReport wq_pull{};
+            auto eaw = sync_replica(*android_wq, http_client,
+                                    {.account_id = acct_a, .vault_id = vault_wq,
+                                     .device_id = "dev-android", .pull_page_size = 40},
+                                    wq_pull);
+            std::vector<Record> android_turns;
+            (void)android_wq->query_records(
+                {.account_id = acct_a, .vault_id = vault_wq, .collection = "llm_turn", .limit = 200},
+                android_turns);
+            Record android_header{};
+            (void)android_wq->get_record(acct_a, vault_wq, "sess-wq", true, android_header);
+            check(!eaw && android_turns.size() == 80 &&
+                      as_string(android_header.payload).find("queue-live-12") != std::string::npos,
+                  "write_queue_android_replica_sees_all_turns_and_latest_header", eaw.message);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Scenario E: offline LLM session merge/rebase, pagination, HTTP restart
+    // -----------------------------------------------------------------------
+    {
+        const std::string vault_off = "vault-off-" + run_tag;
+        check(!http_client.create_vault(acct_a, vault_off, "dev-desktop"), "create_offline_vault");
+        check(!http_client.approve_device(acct_a, vault_off, "dev-android"), "approve_offline_android");
+
+        auto desk_off = open_local("offline-desktop.db", make_passthrough_codec());
+        auto and_off = open_local("offline-android.db", make_passthrough_codec());
+        RecordMeta m{};
+        (void)desk_off->put_record(
+            PutOptions{
+                .account_id = acct_a, .vault_id = vault_off, .collection = "llm_session",
+                .record_id = "sess-off", .sort_key = 1, .operation_id = "op-off-create",
+            },
+            as_bytes(R"({"id":"sess-off","title":"shared","desktop_note":"","android_note":""})"), m);
+        (void)sync_replica(*desk_off, http_client,
+                           {.account_id = acct_a, .vault_id = vault_off, .device_id = "dev-desktop"},
+                           rep);
+        (void)sync_replica(*and_off, http_client,
+                           {.account_id = acct_a, .vault_id = vault_off, .device_id = "dev-android"},
+                           rep);
+
+        (void)desk_off->put_record(
+            PutOptions{
+                .account_id = acct_a, .vault_id = vault_off, .collection = "llm_session",
+                .record_id = "sess-off", .sort_key = 1, .operation_id = "op-off-desk",
+            },
+            as_bytes(R"({"id":"sess-off","title":"shared","desktop_note":"from-desktop","android_note":""})"),
+            m);
+        (void)and_off->put_record(
+            PutOptions{
+                .account_id = acct_a, .vault_id = vault_off, .collection = "llm_session",
+                .record_id = "sess-off", .sort_key = 1, .operation_id = "op-off-and",
+            },
+            as_bytes(R"({"id":"sess-off","title":"shared","desktop_note":"","android_note":"from-android"})"),
+            m);
+
+        Record android_local_before{};
+        (void)and_off->get_record(acct_a, vault_off, "sess-off", true, android_local_before);
+        const std::string android_offline_payload = as_string(android_local_before.payload);
+
+        (void)sync_replica(*desk_off, http_client,
+                           {.account_id = acct_a, .vault_id = vault_off, .device_id = "dev-desktop"},
+                           rep);
+        check(rep.pushed == 1 && rep.push_conflicts == 0, "offline_desktop_session_header_wins_rev2");
+
+        (void)sync_replica(*and_off, http_client,
+                           {.account_id = acct_a, .vault_id = vault_off, .device_id = "dev-android"},
+                           rep);
+        Record android_after_conflict{};
+        (void)and_off->get_record(acct_a, vault_off, "sess-off", true, android_after_conflict);
+        check(rep.push_conflicts == 1 && android_after_conflict.meta.server_revision == 2 &&
+                  as_string(android_after_conflict.payload).find("from-desktop") != std::string::npos,
+              "offline_android_conflict_pulls_desktop_header");
+
+        (void)and_off->ack_outbox(acct_a, vault_off, "op-off-and", 2);
+        const std::string merged =
+            R"({"id":"sess-off","title":"shared","desktop_note":"from-desktop","android_note":"from-android"})";
+        check(android_offline_payload.find("from-android") != std::string::npos,
+              "offline_android_kept_local_note_before_rebase");
+        (void)and_off->put_record(
+            PutOptions{
+                .account_id = acct_a, .vault_id = vault_off, .collection = "llm_session",
+                .record_id = "sess-off", .sort_key = 1, .operation_id = "op-off-merge",
+            },
+            as_bytes(merged), m);
+        (void)sync_replica(*and_off, http_client,
+                           {.account_id = acct_a, .vault_id = vault_off, .device_id = "dev-android"},
+                           rep);
+        check(rep.pushed == 1 && rep.push_conflicts == 0, "offline_android_rebases_merged_header");
+
+        (void)sync_replica(*desk_off, http_client,
+                           {.account_id = acct_a, .vault_id = vault_off, .device_id = "dev-desktop"},
+                           rep);
+        Record desk_merged{};
+        (void)desk_off->get_record(acct_a, vault_off, "sess-off", true, desk_merged);
+        check(desk_merged.meta.server_revision == 3 &&
+                  as_string(desk_merged.payload).find("from-desktop") != std::string::npos &&
+                  as_string(desk_merged.payload).find("from-android") != std::string::npos,
+              "offline_desktop_converges_to_merged_session_header");
+    }
+
+    {
+        const std::string vault_page = "vault-page-" + run_tag;
+        check(!http_client.create_vault(acct_a, vault_page, "dev-desktop"), "create_paginated_vault");
+        check(!http_client.approve_device(acct_a, vault_page, "dev-android"), "approve_paginated_android");
+        auto desk_page = open_local("page-desktop.db", make_passthrough_codec());
+        auto and_page = open_local("page-android.db", make_passthrough_codec());
+        RecordMeta m{};
+        (void)desk_page->put_record(
+            PutOptions{
+                .account_id = acct_a, .vault_id = vault_page, .collection = "llm_session",
+                .record_id = "sess-500", .sort_key = 0, .operation_id = "op-page-sess",
+            },
+            as_bytes(R"({"id":"sess-500","title":"paginated"})"), m);
+        for (int i = 0; i < 500; ++i) {
+            (void)desk_page->put_record(
+                PutOptions{
+                    .account_id = acct_a, .vault_id = vault_page, .collection = "llm_turn",
+                    .record_id = "page-turn-" + std::to_string(i), .parent_id = "sess-500",
+                    .sort_key = i + 1, .operation_id = "op-page-turn-" + std::to_string(i),
+                },
+                as_bytes(json{{"i", i}, {"role", "user"}}.dump()), m);
+        }
+        auto ep = sync_replica(*desk_page, http_client,
+                               {.account_id = acct_a, .vault_id = vault_page, .device_id = "dev-desktop",
+                                .push_limit = 600},
+                               rep);
+        check(!ep && rep.pushed == 501, "paginated_desktop_pushes_500_turns_plus_header", ep.message);
+
+        auto ea = sync_replica(*and_page, http_client,
+                               {.account_id = acct_a, .vault_id = vault_page, .device_id = "dev-android",
+                                .pull_page_size = 50},
+                               rep);
+        std::vector<Record> page_turns;
+        (void)and_page->query_records(
+            {.account_id = acct_a, .vault_id = vault_page, .collection = "llm_turn", .limit = 600},
+            page_turns);
+        check(!ea && rep.pulled_pages >= 10 && page_turns.size() == 500,
+              "paginated_android_pulls_500_turns_in_pages_of_50", ea.message);
+    }
+
+    {
+        const std::string vault_net = "vault-net-" + run_tag;
+        check(!http_client.create_vault(acct_a, vault_net, "dev-desktop"), "create_restart_vault");
+        auto desk_net = open_local("restart-desktop.db", make_passthrough_codec());
+        RecordMeta m{};
+        (void)desk_net->put_record(
+            PutOptions{
+                .account_id = acct_a, .vault_id = vault_net, .collection = "llm_turn",
+                .record_id = "turn-restart", .sort_key = 1, .operation_id = "op-restart-1",
+            },
+            as_bytes(R"({"text":"survive http restart"})"), m);
+
+        server.stop();
+        HttpSyncClient dead(HttpEndpoint{.host = "127.0.0.1", .port = port});
+        SyncReplicaReport dead_rep{};
+        auto dead_err = sync_replica(*desk_net, dead,
+                                     {.account_id = acct_a, .vault_id = vault_net,
+                                      .device_id = "dev-desktop"},
+                                     dead_rep);
+        check(static_cast<bool>(dead_err), "http_sync_fails_while_server_is_down", dead_err.message);
+
+        auto restart_err = server.start("127.0.0.1", port);
+        check(!restart_err && server.bound_port() == port, "http_sync_server_restarts_on_same_port",
+              restart_err.message);
+        HttpSyncClient revived(HttpEndpoint{.host = "127.0.0.1", .port = port});
+        auto live_err = sync_replica(*desk_net, revived,
+                                     {.account_id = acct_a, .vault_id = vault_net,
+                                      .device_id = "dev-desktop"},
+                                     rep);
+        std::vector<PgStoredRecordView> net_rows;
+        (void)pg_shared->query_records(acct_a, vault_net, "llm_turn", 10, true, net_rows);
+        check(!live_err && rep.pushed == 1 && net_rows.size() == 1 &&
+                  as_string(net_rows[0].wire_payload).find("survive http restart") != std::string::npos,
+              "http_restart_resumes_pending_outbox_push", live_err.message);
+        http_client = HttpSyncClient(HttpEndpoint{.host = "127.0.0.1", .port = port});
+    }
+
+    {
+        std::vector<std::uint8_t> rec_pkg = as_bytes("PMRK-TEST-RECOVERY-PACKAGE");
+        check(!http_client.put_recovery_package(acct_a, vault_plain, rec_pkg),
+              "http_put_recovery_package");
+        std::vector<std::uint8_t> rec_got;
+        auto eget = http_client.get_recovery_package(acct_a, vault_plain, rec_got);
+        check(!eget && rec_got == rec_pkg, "http_get_recovery_package_roundtrip", eget.message);
+    }
+
+    // -----------------------------------------------------------------------
+    // Scenario G: HTTP auth boundary (device tokens + custom JWT verifier)
+    // -----------------------------------------------------------------------
+    {
+        const std::string vault_auth = "vault-auth-" + run_tag;
+        const std::string admin_token = "admin-token-" + run_tag;
+        const std::string desk_token = "desk-token-" + run_tag;
+        const std::string and_token = "and-token-" + run_tag;
+        const std::string exp_token = "exp-token-" + run_tag;
+
+        HttpServerAuthConfig auth_cfg{
+            .require_bearer_auth = true,
+            .admin_token = admin_token,
+        };
+        PgHttpServer auth_server(pg_shared, auth_cfg);
+        auto eas = auth_server.start("127.0.0.1", 0);
+        const std::uint16_t auth_port = auth_server.bound_port();
+        check(!eas && auth_port > 0, "auth_http_server_starts", eas.message);
+
+        HttpSyncClient anon(HttpEndpoint{.host = "127.0.0.1", .port = auth_port});
+        HttpSyncClient admin(HttpEndpoint{.host = "127.0.0.1", .port = auth_port, .bearer_token = admin_token});
+        HttpSyncClient desk(HttpEndpoint{.host = "127.0.0.1", .port = auth_port, .bearer_token = desk_token});
+        HttpSyncClient phone(HttpEndpoint{.host = "127.0.0.1", .port = auth_port, .bearer_token = and_token});
+        HttpSyncClient wrong(HttpEndpoint{.host = "127.0.0.1", .port = auth_port, .bearer_token = "wrong-token-xx"});
+
+        SyncServerHealth ah{};
+        check(!anon.health(ah) && ah.backend == "postgres", "auth_health_stays_unauthenticated");
+
+        check(static_cast<bool>(anon.create_vault(acct_a, vault_auth, "dev-desktop")),
+              "auth_missing_admin_token_rejects_create_vault");
+        check(static_cast<bool>(desk.create_vault(acct_a, vault_auth, "dev-desktop")),
+              "auth_device_token_cannot_call_admin_create_vault");
+        check(!admin.create_vault(acct_a, vault_auth, "dev-desktop"), "auth_admin_creates_vault");
+        check(!admin.approve_device(acct_a, vault_auth, "dev-android"), "auth_admin_approves_android");
+        check(!admin.issue_device_token(acct_a, vault_auth, "dev-desktop", desk_token),
+              "auth_issue_desktop_token");
+        check(!admin.issue_device_token(acct_a, vault_auth, "dev-android", and_token),
+              "auth_issue_android_token");
+
+        const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::system_clock::now().time_since_epoch())
+                                .count();
+        check(!admin.issue_device_token(acct_a, vault_auth, "dev-android", exp_token, now_ms - 1000),
+              "auth_issue_already_expired_token");
+
+        SyncPushRequest push{
+            .account_id = acct_a, .vault_id = vault_auth, .device_id = "dev-desktop",
+            .operation_id = "op-auth-1", .record_id = "auth-rec", .collection = "llm_turn",
+            .base_revision = 0, .wire_payload = as_bytes(R"({"auth":true})"),
+        };
+        SyncPushResult pr{};
+        (void)anon.push_op(push, pr);
+        check(!pr.ok && pr.error_code == "unauthorized", "auth_missing_bearer_rejects_push");
+        (void)wrong.push_op(push, pr);
+        check(!pr.ok && pr.error_code == "unauthorized", "auth_wrong_bearer_rejects_push");
+
+        HttpSyncClient expired(HttpEndpoint{.host = "127.0.0.1", .port = auth_port, .bearer_token = exp_token});
+        SyncPushRequest exp_push = push;
+        exp_push.device_id = "dev-android";
+        exp_push.operation_id = "op-auth-exp";
+        (void)expired.push_op(exp_push, pr);
+        check(!pr.ok && pr.error_code == "token_expired", "auth_expired_token_rejects_push");
+
+        SyncPushRequest mismatch = push;
+        mismatch.device_id = "dev-android";
+        (void)desk.push_op(mismatch, pr);
+        check(!pr.ok && pr.error_code == "forbidden", "auth_token_principal_mismatch_rejected");
+
+        (void)desk.push_op(push, pr);
+        check(pr.ok && pr.server_revision == 1, "auth_valid_device_token_pushes");
+
+        SyncPullResult pull{};
+        (void)phone.pull_since(acct_a, vault_auth, "dev-android", 0, 10, pull);
+        check(pull.ok && pull.changes.size() == 1, "auth_android_token_pulls_desktop_change");
+
+        (void)admin.push_op(push, pr);
+        check(!pr.ok && pr.error_code == "unauthorized", "auth_admin_token_cannot_push_as_device");
+
+        check(!admin.revoke_device(acct_a, vault_auth, "dev-android", 2), "auth_revoke_android");
+        (void)phone.pull_since(acct_a, vault_auth, "dev-android", 0, 10, pull);
+        check(!pull.ok && pull.error_code == "revoked", "auth_revoked_device_token_blocked");
+
+        HttpServerAuthConfig jwt_cfg{
+            .require_bearer_auth = true,
+            .admin_token = admin_token,
+            .custom_verifier =
+                [](std::string_view bearer, SyncAuthPrincipal& principal_out, std::string& err_code_out) {
+                    constexpr std::string_view k_prefix = "jwt:";
+                    if (bearer.size() <= k_prefix.size() || bearer.substr(0, k_prefix.size()) != k_prefix) {
+                        err_code_out = "unauthorized";
+                        return false;
+                    }
+                    const std::string rest(bearer.substr(k_prefix.size()));
+                    const auto p1 = rest.find(':');
+                    const auto p2 = p1 == std::string::npos ? std::string::npos : rest.find(':', p1 + 1);
+                    if (p1 == std::string::npos || p2 == std::string::npos) {
+                        err_code_out = "unauthorized";
+                        return false;
+                    }
+                    principal_out = SyncAuthPrincipal{
+                        .account_id = rest.substr(0, p1),
+                        .vault_id = rest.substr(p1 + 1, p2 - p1 - 1),
+                        .device_id = rest.substr(p2 + 1),
+                    };
+                    return true;
+                },
+        };
+        PgHttpServer jwt_server(pg_shared, jwt_cfg);
+        auto ejs = jwt_server.start("127.0.0.1", 0);
+        check(!ejs && jwt_server.bound_port() > 0, "jwt_http_server_starts", ejs.message);
+        const std::string jwt_ok = "jwt:" + acct_a + ":" + vault_auth + ":dev-desktop";
+        HttpSyncClient jwt_cli(HttpEndpoint{
+            .host = "127.0.0.1", .port = jwt_server.bound_port(), .bearer_token = jwt_ok});
+        HttpSyncClient jwt_bad(HttpEndpoint{
+            .host = "127.0.0.1", .port = jwt_server.bound_port(), .bearer_token = "jwt:bad"});
+        SyncPushRequest jwt_push = push;
+        jwt_push.operation_id = "op-auth-jwt";
+        jwt_push.record_id = "auth-jwt-rec";
+        jwt_push.base_revision = 0;
+        (void)jwt_cli.push_op(jwt_push, pr);
+        check(pr.ok, "auth_custom_verifier_accepts_scoped_jwt");
+        (void)jwt_bad.push_op(jwt_push, pr);
+        check(!pr.ok && pr.error_code == "unauthorized", "auth_custom_verifier_rejects_malformed_jwt");
+
+        jwt_server.stop();
+        auth_server.stop();
+    }
+
     server.stop();
     if (scratch_override.empty())
         std::filesystem::remove_all(scratch, ec);
@@ -573,12 +1016,18 @@ CLI::App* register_pg_commands(CLI::App& app,
         std::size_t limit = 100;
         bool include_payload = false;
         std::string scratch_dir;
+        std::string bearer_token;
+        std::string admin_token;
+        std::string raw_token;
+        std::int64_t expires_ms = 0;
+        bool require_auth = false;
     };
     auto args = std::make_shared<PgArgs>();
 
     auto* sub_health = cmd_pg->add_subcommand("health", "Check PostgreSQL (or HTTP sync server) health");
     sub_health->add_option("--pg-uri", args->pg_uri, "PostgreSQL URI (or PM_PG_URI / DATABASE_URL)");
     sub_health->add_option("--server", args->server_url, "HTTP sync server URL (e.g. http://127.0.0.1:8787)");
+    sub_health->add_option("--bearer", args->bearer_token, "Optional Authorization Bearer token");
 
     auto* sub_init = cmd_pg->add_subcommand("init", "Apply PostgreSQL pm_sync_* schema migrations");
     sub_init->add_option("--pg-uri", args->pg_uri, "PostgreSQL URI (or PM_PG_URI / DATABASE_URL)");
@@ -589,6 +1038,7 @@ CLI::App* register_pg_commands(CLI::App& app,
     sub_create_vault->add_option("--account", args->account_id)->required();
     sub_create_vault->add_option("--vault", args->vault_id)->required();
     sub_create_vault->add_option("--device", args->device_id)->required();
+    sub_create_vault->add_option("--bearer", args->bearer_token, "Admin bearer token when the HTTP server requires auth");
 
     auto* sub_approve = cmd_pg->add_subcommand("approve-device", "Approve an additional device for a vault");
     sub_approve->add_option("--pg-uri", args->pg_uri, "PostgreSQL URI");
@@ -596,6 +1046,7 @@ CLI::App* register_pg_commands(CLI::App& app,
     sub_approve->add_option("--account", args->account_id)->required();
     sub_approve->add_option("--vault", args->vault_id)->required();
     sub_approve->add_option("--device", args->device_id)->required();
+    sub_approve->add_option("--bearer", args->bearer_token, "Admin bearer token when the HTTP server requires auth");
 
     auto* sub_revoke = cmd_pg->add_subcommand("revoke-device", "Revoke a device and optionally bump key epoch");
     sub_revoke->add_option("--pg-uri", args->pg_uri, "PostgreSQL URI");
@@ -604,6 +1055,17 @@ CLI::App* register_pg_commands(CLI::App& app,
     sub_revoke->add_option("--vault", args->vault_id)->required();
     sub_revoke->add_option("--device", args->device_id)->required();
     sub_revoke->add_option("--new-epoch", args->new_epoch, "Optional new key epoch");
+    sub_revoke->add_option("--bearer", args->bearer_token, "Admin bearer token when the HTTP server requires auth");
+
+    auto* sub_issue = cmd_pg->add_subcommand("issue-token", "Issue a device bearer token for HTTP sync");
+    sub_issue->add_option("--pg-uri", args->pg_uri, "PostgreSQL URI");
+    sub_issue->add_option("--server", args->server_url, "HTTP sync server URL");
+    sub_issue->add_option("--account", args->account_id)->required();
+    sub_issue->add_option("--vault", args->vault_id)->required();
+    sub_issue->add_option("--device", args->device_id)->required();
+    sub_issue->add_option("--token", args->raw_token, "Raw device bearer token (>= 8 bytes)")->required();
+    sub_issue->add_option("--expires-ms", args->expires_ms, "Unix expiry in ms; 0 means no expiry");
+    sub_issue->add_option("--bearer", args->bearer_token, "Admin bearer token when the HTTP server requires auth");
 
     auto* sub_query = cmd_pg->add_subcommand("query", "List synced records stored in PostgreSQL");
     sub_query->add_option("--pg-uri", args->pg_uri, "PostgreSQL URI");
@@ -619,6 +1081,7 @@ CLI::App* register_pg_commands(CLI::App& app,
     sub_sync->add_option("--account", args->account_id)->required();
     sub_sync->add_option("--vault", args->vault_id)->required();
     sub_sync->add_option("--device", args->device_id)->required();
+    sub_sync->add_option("--bearer", args->bearer_token, "Device bearer token when the HTTP server requires auth");
 
     auto* sub_push = cmd_pg->add_subcommand("push", "Push local SQLite outbox to PG/HTTP server");
     sub_push->add_option("--pg-uri", args->pg_uri, "Direct PostgreSQL URI");
@@ -626,6 +1089,7 @@ CLI::App* register_pg_commands(CLI::App& app,
     sub_push->add_option("--account", args->account_id)->required();
     sub_push->add_option("--vault", args->vault_id)->required();
     sub_push->add_option("--device", args->device_id)->required();
+    sub_push->add_option("--bearer", args->bearer_token, "Device bearer token when the HTTP server requires auth");
 
     auto* sub_pull = cmd_pg->add_subcommand("pull", "Pull remote changes from PG/HTTP server into local SQLite");
     sub_pull->add_option("--pg-uri", args->pg_uri, "Direct PostgreSQL URI");
@@ -633,11 +1097,14 @@ CLI::App* register_pg_commands(CLI::App& app,
     sub_pull->add_option("--account", args->account_id)->required();
     sub_pull->add_option("--vault", args->vault_id)->required();
     sub_pull->add_option("--device", args->device_id)->required();
+    sub_pull->add_option("--bearer", args->bearer_token, "Device bearer token when the HTTP server requires auth");
 
     auto* sub_serve = cmd_pg->add_subcommand("serve", "Run standalone HTTP sync server backed by PostgreSQL");
     sub_serve->add_option("--pg-uri", args->pg_uri, "PostgreSQL URI (or PM_PG_URI / DATABASE_URL)");
     sub_serve->add_option("--bind", args->bind, "Bind IPv4 address (default 127.0.0.1)");
     sub_serve->add_option("--port", args->port, "Bind TCP port (default 8787; 0 for ephemeral)");
+    sub_serve->add_flag("--require-auth", args->require_auth, "Require Authorization Bearer tokens");
+    sub_serve->add_option("--admin-token", args->admin_token, "Admin bearer token used with --require-auth");
 
     auto* sub_selftest = cmd_pg->add_subcommand(
         "selftest", "Run full Desktop+Android <-> HTTP Server <-> PostgreSQL sync emulation suite");
@@ -676,6 +1143,7 @@ CLI::App* register_pg_commands(CLI::App& app,
                 exit_code_out = 2;
                 return;
             }
+            ep.bearer_token = args->bearer_token;
             HttpSyncClient client(ep);
             err = sync_replica(*local, client, sopts, report);
         } else {
@@ -718,6 +1186,7 @@ CLI::App* register_pg_commands(CLI::App& app,
                 exit_code_out = 2;
                 return;
             }
+            ep.bearer_token = args->bearer_token;
             HttpSyncClient cli(ep);
             err = cli.health(h);
         } else {
@@ -770,6 +1239,7 @@ CLI::App* register_pg_commands(CLI::App& app,
                 exit_code_out = 2;
                 return;
             }
+            ep.bearer_token = args->bearer_token;
             HttpSyncClient cli(ep);
             err = cli.create_vault(args->account_id, args->vault_id, args->device_id);
         } else {
@@ -802,6 +1272,7 @@ CLI::App* register_pg_commands(CLI::App& app,
                 exit_code_out = 2;
                 return;
             }
+            ep.bearer_token = args->bearer_token;
             HttpSyncClient cli(ep);
             err = cli.approve_device(args->account_id, args->vault_id, args->device_id);
         } else {
@@ -833,6 +1304,7 @@ CLI::App* register_pg_commands(CLI::App& app,
                 exit_code_out = 2;
                 return;
             }
+            ep.bearer_token = args->bearer_token;
             HttpSyncClient cli(ep);
             err = cli.revoke_device(args->account_id, args->vault_id, args->device_id, args->new_epoch);
         } else {
@@ -851,6 +1323,40 @@ CLI::App* register_pg_commands(CLI::App& app,
             return;
         }
         std::cout << json{{"ok", true}, {"revoked", true}, {"device_id", args->device_id}}.dump() << "\n";
+        exit_code_out = 0;
+    });
+
+    sub_issue->callback([args, &exit_code_out]() {
+        Error err;
+        if (!args->server_url.empty()) {
+            HttpEndpoint ep{};
+            std::string perr;
+            if (!parse_http_url(args->server_url, ep, perr)) {
+                std::cout << error_json(Error::make(ErrorCode::InvalidArgument, perr)).dump() << "\n";
+                exit_code_out = 2;
+                return;
+            }
+            ep.bearer_token = args->bearer_token;
+            HttpSyncClient cli(ep);
+            err = cli.issue_device_token(args->account_id, args->vault_id, args->device_id,
+                                         args->raw_token, args->expires_ms);
+        } else {
+#if PM_DATABASE_HAS_POSTGRES
+            auto pg = PgSyncStore::open(
+                PgSyncOptions{.conninfo = resolve_pg_uri(args->pg_uri), .auto_migrate = true}, err);
+            if (!err && pg)
+                err = pg->issue_device_token(args->account_id, args->vault_id, args->device_id,
+                                             args->raw_token, args->expires_ms);
+#else
+            err = Error::make(ErrorCode::BackendUnavailable, "PostgreSQL libpq support is not compiled");
+#endif
+        }
+        if (err) {
+            std::cout << error_json(err).dump() << "\n";
+            exit_code_out = 1;
+            return;
+        }
+        std::cout << json{{"ok", true}, {"device_id", args->device_id}, {"issued", true}}.dump() << "\n";
         exit_code_out = 0;
     });
 
@@ -918,7 +1424,18 @@ CLI::App* register_pg_commands(CLI::App& app,
         SyncServerHealth h{};
         (void)pg->health(h);
         std::shared_ptr<PgSyncStore> pg_shared(std::move(pg));
-        PgHttpServer server(pg_shared);
+        HttpServerAuthConfig auth{};
+        if (args->require_auth) {
+            if (args->admin_token.empty()) {
+                std::cout << error_json(Error::make(ErrorCode::InvalidArgument,
+                                                    "--require-auth needs --admin-token")).dump() << "\n";
+                exit_code_out = 2;
+                return;
+            }
+            auth.require_bearer_auth = true;
+            auth.admin_token = args->admin_token;
+        }
+        PgHttpServer server(pg_shared, auth);
         if (auto e = server.start(args->bind, args->port)) {
             std::cout << error_json(e).dump() << "\n";
             exit_code_out = 1;
@@ -934,6 +1451,7 @@ CLI::App* register_pg_commands(CLI::App& app,
             {"bind", args->bind},
             {"port", server.bound_port()},
             {"url", "http://" + args->bind + ":" + std::to_string(server.bound_port())},
+            {"require_auth", args->require_auth},
             {"health", health_to_json(h)},
         }.dump() << std::endl;
 

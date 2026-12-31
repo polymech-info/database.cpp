@@ -26,6 +26,29 @@ struct PgResDeleter {
 };
 using PgRes = std::unique_ptr<PGresult, PgResDeleter>;
 
+std::size_t change_bytes(const RemoteChange& ch) {
+    return ch.wire_payload.size() + ch.summary_json.size();
+}
+
+void trim_pull_bytes(SyncPullResult& out, std::size_t max_bytes, std::uint64_t fallback_cursor) {
+    if (max_bytes == 0 || out.changes.empty())
+        return;
+    std::size_t used = 0;
+    std::size_t keep = 0;
+    for (; keep < out.changes.size(); ++keep) {
+        const std::size_t n = change_bytes(out.changes[keep]);
+        if (keep > 0 && used + n > max_bytes)
+            break;
+        used += n;
+    }
+    if (keep < out.changes.size()) {
+        out.has_more = true;
+        out.changes.resize(keep);
+        if (!out.is_snapshot)
+            out.next_cursor = out.changes.empty() ? fallback_cursor : out.changes.back().cursor;
+    }
+}
+
 struct PgConnDeleter {
     void operator()(PGconn* c) const noexcept {
         if (c)
@@ -97,7 +120,7 @@ struct PgMigration {
     const char* sql;
 };
 
-constexpr std::array<PgMigration, 1> k_pg_migrations = {{
+constexpr std::array<PgMigration, 3> k_pg_migrations = {{
     {
         1,
         "initial_sync_schema",
@@ -176,6 +199,32 @@ constexpr std::array<PgMigration, 1> k_pg_migrations = {{
             created_ms        BIGINT NOT NULL DEFAULT 0,
             PRIMARY KEY (vault_id, operation_id)
         );
+        )SQL",
+    },
+    {
+        2,
+        "device_bearer_tokens",
+        R"SQL(
+        CREATE TABLE IF NOT EXISTS pm_sync_device_tokens (
+            token_sha256      BYTEA  PRIMARY KEY,
+            account_id        TEXT   NOT NULL,
+            vault_id          TEXT   NOT NULL REFERENCES pm_sync_vaults(vault_id) ON DELETE CASCADE,
+            device_id         TEXT   NOT NULL,
+            expires_ms        BIGINT NOT NULL DEFAULT 0,
+            revoked_ms        BIGINT NOT NULL DEFAULT 0,
+            created_ms        BIGINT NOT NULL DEFAULT 0
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_pm_sync_device_tokens_scope
+            ON pm_sync_device_tokens (vault_id, device_id);
+        )SQL",
+    },
+    {
+        3,
+        "vault_require_encryption",
+        R"SQL(
+        ALTER TABLE pm_sync_vaults
+            ADD COLUMN IF NOT EXISTS require_encryption BOOLEAN NOT NULL DEFAULT FALSE;
         )SQL",
     },
 }};
@@ -519,6 +568,44 @@ Error PgSyncStore::create_vault(std::string_view owner_account,
     return tx.commit();
 }
 
+Error PgSyncStore::set_vault_require_encryption(std::string_view owner_account,
+                                                std::string_view vault_id,
+                                                bool require_encryption) {
+    if (auto e = validate_identifier(owner_account, "account_id", 128))
+        return e;
+    if (auto e = validate_identifier(vault_id, "vault_id", 128))
+        return e;
+
+    std::lock_guard lock(impl_->mutex);
+    if (auto e = impl_->ensure_connected_locked())
+        return e;
+
+    Error err;
+    PgTx tx(impl_->conn.get(), err);
+    if (err)
+        return err;
+
+    const std::string vid(vault_id);
+    const char* p[1] = {vid.c_str()};
+    auto vres = impl_->exec_params_locked(
+        "SELECT owner_account FROM pm_sync_vaults WHERE vault_id=$1 FOR UPDATE;",
+        1, p, nullptr, nullptr, PGRES_TUPLES_OK, err);
+    if (err)
+        return err;
+    if (PQntuples(vres.get()) == 0 || cell_text(vres.get(), 0, 0) != owner_account)
+        return Error::make(ErrorCode::AccountScopeMismatch, "vault not found or not owned by account");
+
+    const std::string flag = require_encryption ? "true" : "false";
+    const std::string ts_s = std::to_string(now_unix_ms());
+    const char* up[3] = {flag.c_str(), ts_s.c_str(), vid.c_str()};
+    (void)impl_->exec_params_locked(
+        "UPDATE pm_sync_vaults SET require_encryption = $1::boolean, updated_ms = $2 WHERE vault_id = $3;",
+        3, up, nullptr, nullptr, PGRES_COMMAND_OK, err);
+    if (err)
+        return err;
+    return tx.commit();
+}
+
 Error PgSyncStore::approve_device(std::string_view owner_account,
                                   std::string_view vault_id,
                                   std::string_view device_id) {
@@ -657,13 +744,243 @@ Error PgSyncStore::advance_retention_floor(std::string_view owner_account,
     return tx.commit();
 }
 
+Error PgSyncStore::issue_device_token(std::string_view owner_account,
+                                      std::string_view vault_id,
+                                      std::string_view device_id,
+                                      std::string_view raw_token,
+                                      std::int64_t expires_ms) {
+    if (auto e = validate_identifier(owner_account, "account_id", 128))
+        return e;
+    if (auto e = validate_identifier(vault_id, "vault_id", 128))
+        return e;
+    if (auto e = validate_identifier(device_id, "device_id", 128))
+        return e;
+    if (raw_token.size() < 8)
+        return Error::make(ErrorCode::InvalidArgument, "device bearer token must be at least 8 bytes");
+
+    std::lock_guard lock(impl_->mutex);
+    if (auto e = impl_->ensure_connected_locked())
+        return e;
+
+    Error err;
+    PgTx tx(impl_->conn.get(), err);
+    if (err)
+        return err;
+
+    std::uint64_t cc = 0;
+    std::uint64_t rf = 0;
+    std::string auth_err;
+    if (auto e = impl_->check_device_auth_locked(owner_account, vault_id, device_id,
+                                                 /*for_update=*/true, cc, rf, auth_err)) {
+        return e;
+    }
+    if (!auth_err.empty()) {
+        return Error::make(ErrorCode::AccountScopeMismatch,
+                           "cannot issue token: device is " + auth_err);
+    }
+
+    const std::string acct(owner_account);
+    const std::string vid(vault_id);
+    const std::string dev(device_id);
+    const std::string exp_s = std::to_string(expires_ms);
+    const std::string ts_s = std::to_string(now_unix_ms());
+    const char* p[6] = {raw_token.data(), acct.c_str(), vid.c_str(), dev.c_str(), exp_s.c_str(), ts_s.c_str()};
+    const int l[6] = {static_cast<int>(raw_token.size()), 0, 0, 0, 0, 0};
+    const int f[6] = {1, 0, 0, 0, 0, 0};
+    (void)impl_->exec_params_locked(
+        "INSERT INTO pm_sync_device_tokens("
+        "  token_sha256, account_id, vault_id, device_id, expires_ms, revoked_ms, created_ms"
+        ") VALUES(sha256($1::bytea), $2, $3, $4, $5::bigint, 0, $6::bigint) "
+        "ON CONFLICT (token_sha256) DO UPDATE SET "
+        "  account_id=EXCLUDED.account_id, vault_id=EXCLUDED.vault_id, device_id=EXCLUDED.device_id,"
+        "  expires_ms=EXCLUDED.expires_ms, revoked_ms=0;",
+        6, p, l, f, PGRES_COMMAND_OK, err);
+    if (err)
+        return err;
+    return tx.commit();
+}
+
+Error PgSyncStore::verify_device_token(std::string_view raw_token,
+                                       SyncAuthPrincipal& principal_out,
+                                       std::string& auth_err_code_out) {
+    principal_out = {};
+    auth_err_code_out.clear();
+    if (raw_token.empty()) {
+        auth_err_code_out = "unauthorized";
+        return Error::ok();
+    }
+
+    std::lock_guard lock(impl_->mutex);
+    if (auto e = impl_->ensure_connected_locked())
+        return e;
+
+    const char* p[1] = {raw_token.data()};
+    const int l[1] = {static_cast<int>(raw_token.size())};
+    const int f[1] = {1};
+    Error err;
+    auto res = impl_->exec_params_locked(
+        "SELECT t.account_id, t.vault_id, t.device_id, t.expires_ms, t.revoked_ms, d.approved "
+        "FROM pm_sync_device_tokens t "
+        "JOIN pm_sync_devices d ON d.vault_id = t.vault_id AND d.device_id = t.device_id "
+        "WHERE t.token_sha256 = sha256($1::bytea);",
+        1, p, l, f, PGRES_TUPLES_OK, err);
+    if (err)
+        return err;
+    if (PQntuples(res.get()) == 0) {
+        auth_err_code_out = "unauthorized";
+        return Error::ok();
+    }
+    const std::int64_t expires_ms = cell_int64(res.get(), 0, 3);
+    const std::int64_t revoked_ms = cell_int64(res.get(), 0, 4);
+    const bool approved = cell_bool(res.get(), 0, 5);
+    if (revoked_ms > 0 || !approved) {
+        auth_err_code_out = "revoked";
+        return Error::ok();
+    }
+    if (expires_ms > 0 && now_unix_ms() >= expires_ms) {
+        auth_err_code_out = "token_expired";
+        return Error::ok();
+    }
+    principal_out = SyncAuthPrincipal{
+        .account_id = cell_text(res.get(), 0, 0),
+        .vault_id = cell_text(res.get(), 0, 1),
+        .device_id = cell_text(res.get(), 0, 2),
+    };
+    return Error::ok();
+}
+
+Error PgSyncStore::put_recovery_package(std::string_view owner_account,
+                                        std::string_view vault_id,
+                                        std::span<const std::uint8_t> pkg) {
+    if (auto e = validate_identifier(owner_account, "account_id", 128))
+        return e;
+    if (auto e = validate_identifier(vault_id, "vault_id", 128))
+        return e;
+
+    std::lock_guard lock(impl_->mutex);
+    if (auto e = impl_->ensure_connected_locked())
+        return e;
+
+    Error err;
+    PgTx tx(impl_->conn.get(), err);
+    if (err)
+        return err;
+
+    const std::string vid(vault_id);
+    const std::string ts_s = std::to_string(now_unix_ms());
+    const char* vp[1] = {vid.c_str()};
+    auto vres = impl_->exec_params_locked(
+        "SELECT owner_account FROM pm_sync_vaults WHERE vault_id=$1 FOR UPDATE;",
+        1, vp, nullptr, nullptr, PGRES_TUPLES_OK, err);
+    if (err)
+        return err;
+    if (PQntuples(vres.get()) == 0 || cell_text(vres.get(), 0, 0) != owner_account)
+        return Error::make(ErrorCode::AccountScopeMismatch, "vault not found or not owned by account");
+
+    const char* ptr = pkg.empty() ? "" : reinterpret_cast<const char*>(pkg.data());
+    const int len = static_cast<int>(pkg.size());
+    const char* up[3] = {ptr, ts_s.c_str(), vid.c_str()};
+    const int ul[3] = {len, 0, 0};
+    const int uf[3] = {1, 0, 0};
+    (void)impl_->exec_params_locked(
+        "UPDATE pm_sync_vaults SET recovery_package = $1::bytea, updated_ms = $2 WHERE vault_id = $3;",
+        3, up, ul, uf, PGRES_COMMAND_OK, err);
+    if (err)
+        return err;
+    return tx.commit();
+}
+
+Error PgSyncStore::get_recovery_package(std::string_view owner_account,
+                                        std::string_view vault_id,
+                                        std::vector<std::uint8_t>& out) {
+    out.clear();
+    if (auto e = validate_identifier(owner_account, "account_id", 128))
+        return e;
+    if (auto e = validate_identifier(vault_id, "vault_id", 128))
+        return e;
+
+    std::lock_guard lock(impl_->mutex);
+    if (auto e = impl_->ensure_connected_locked())
+        return e;
+
+    const std::string vid(vault_id);
+    const char* p[1] = {vid.c_str()};
+    Error err;
+    auto res = impl_->exec_params_locked(
+        "SELECT owner_account, recovery_package FROM pm_sync_vaults WHERE vault_id=$1;",
+        1, p, nullptr, nullptr, PGRES_TUPLES_OK, err);
+    if (err)
+        return err;
+    if (PQntuples(res.get()) == 0 || cell_text(res.get(), 0, 0) != owner_account)
+        return Error::make(ErrorCode::AccountScopeMismatch, "vault not found or not owned by account");
+    out = decode_bytea_cell(res.get(), 0, 1);
+    if (out.empty())
+        return Error::make(ErrorCode::NotFound, "no recovery package stored");
+    return Error::ok();
+}
+
+Error PgSyncStore::dump_vault_wire_bytes(std::string_view vault_id, std::vector<std::uint8_t>& out) {
+    out.clear();
+    std::lock_guard lock(impl_->mutex);
+    if (auto e = impl_->ensure_connected_locked())
+        return e;
+
+    const std::string vid(vault_id);
+    const char* p[1] = {vid.c_str()};
+    Error err;
+
+    auto append_str = [&](const std::string& s) {
+        out.insert(out.end(), s.begin(), s.end());
+    };
+    auto append_vec = [&](const std::vector<std::uint8_t>& v) {
+        out.insert(out.end(), v.begin(), v.end());
+    };
+
+    auto vr = impl_->exec_params_locked(
+        "SELECT owner_account, recovery_package FROM pm_sync_vaults WHERE vault_id=$1;",
+        1, p, nullptr, nullptr, PGRES_TUPLES_OK, err);
+    if (err)
+        return err;
+    for (int i = 0; i < PQntuples(vr.get()); ++i) {
+        append_str(cell_text(vr.get(), i, 0));
+        append_vec(decode_bytea_cell(vr.get(), i, 1));
+    }
+
+    auto rr = impl_->exec_params_locked(
+        "SELECT record_id, collection, operation_id, summary_json, wire_payload "
+        "FROM pm_sync_records WHERE vault_id=$1;",
+        1, p, nullptr, nullptr, PGRES_TUPLES_OK, err);
+    if (err)
+        return err;
+    for (int i = 0; i < PQntuples(rr.get()); ++i) {
+        append_str(cell_text(rr.get(), i, 0));
+        append_str(cell_text(rr.get(), i, 1));
+        append_str(cell_text(rr.get(), i, 2));
+        append_str(cell_text(rr.get(), i, 3));
+        append_vec(decode_bytea_cell(rr.get(), i, 4));
+    }
+
+    auto cr = impl_->exec_params_locked(
+        "SELECT summary_json, wire_payload FROM pm_sync_changes WHERE vault_id=$1;",
+        1, p, nullptr, nullptr, PGRES_TUPLES_OK, err);
+    if (err)
+        return err;
+    for (int i = 0; i < PQntuples(cr.get()); ++i) {
+        append_str(cell_text(cr.get(), i, 0));
+        append_vec(decode_bytea_cell(cr.get(), i, 1));
+    }
+    return Error::ok();
+}
+
 void PgSyncStore::drop_next_ack() noexcept {
     std::lock_guard lock(impl_->mutex);
     impl_->drop_next_ack = true;
 }
 
-Error PgSyncStore::push_op(const SyncPushRequest& req, SyncPushResult& out) {
+Error PgSyncStore::push_op(const SyncPushRequest& req, const SyncCall& call, SyncPushResult& out) {
     out = {};
+    if (auto e = call.check())
+        return e;
     if (auto e = validate_identifier(req.account_id, "account_id", 128))
         return e;
     if (auto e = validate_identifier(req.vault_id, "vault_id", 128))
@@ -697,13 +1014,35 @@ Error PgSyncStore::push_op(const SyncPushRequest& req, SyncPushResult& out) {
         out.ok = false;
         out.error_code = auth_err;
         out.error_message = (auth_err == "revoked") ? "device has been revoked" : "account or device not authorized";
+        normalize_sync_push_result(out);
         return Error::ok();
     }
 
-    const char* payload_ptr = req.wire_payload.empty()
+    {
+        const char* vp[1] = {req.vault_id.c_str()};
+        auto vres = impl_->exec_params_locked(
+            "SELECT require_encryption FROM pm_sync_vaults WHERE vault_id=$1;",
+            1, vp, nullptr, nullptr, PGRES_TUPLES_OK, err);
+        if (err)
+            return err;
+        if (PQntuples(vres.get()) > 0 && cell_bool(vres.get(), 0, 0) &&
+            req.encoding != RecordEncoding::Encrypted) {
+            out.ok = false;
+            out.error_code = "encryption_required";
+            out.error_message = "vault requires encrypted payloads";
+            normalize_sync_push_result(out);
+            return Error::ok();
+        }
+    }
+
+    SyncPushRequest sealed_req = req;
+    if (sealed_req.encoding == RecordEncoding::Encrypted)
+        sealed_req.summary_json.clear();
+
+    const char* payload_ptr = sealed_req.wire_payload.empty()
         ? ""
-        : reinterpret_cast<const char*>(req.wire_payload.data());
-    const int payload_len = static_cast<int>(req.wire_payload.size());
+        : reinterpret_cast<const char*>(sealed_req.wire_payload.data());
+    const int payload_len = static_cast<int>(sealed_req.wire_payload.size());
 
     // 1. Check idempotency / tamper detection using native PG sha256(bytea).
     {
@@ -722,6 +1061,7 @@ Error PgSyncStore::push_op(const SyncPushRequest& req, SyncPushResult& out) {
                 out.ok = false;
                 out.error_code = "operation_mismatch";
                 out.error_message = "operation_id reused with different wire payload digest";
+                normalize_sync_push_result(out);
                 return Error::ok();
             }
             out.ok = true;
@@ -729,6 +1069,7 @@ Error PgSyncStore::push_op(const SyncPushRequest& req, SyncPushResult& out) {
             out.server_revision = cell_uint64(ores.get(), 0, 0);
             out.change_cursor = cell_uint64(ores.get(), 0, 1);
             out.deduplicated = true;
+            normalize_sync_push_result(out);
             return Error::ok();
         }
     }
@@ -751,6 +1092,7 @@ Error PgSyncStore::push_op(const SyncPushRequest& req, SyncPushResult& out) {
                 out.error_code = "tombstoned";
                 out.error_message = "cannot resurrect tombstoned record";
                 out.server_revision = current_rev;
+                normalize_sync_push_result(out);
                 return Error::ok();
             }
             if (req.base_revision != current_rev) {
@@ -758,6 +1100,7 @@ Error PgSyncStore::push_op(const SyncPushRequest& req, SyncPushResult& out) {
                 out.error_code = "conflict";
                 out.error_message = "base_revision does not match server_revision";
                 out.server_revision = current_rev;
+                normalize_sync_push_result(out);
                 return Error::ok();
             }
         } else if (req.base_revision != 0) {
@@ -765,6 +1108,7 @@ Error PgSyncStore::push_op(const SyncPushRequest& req, SyncPushResult& out) {
             out.error_code = "conflict";
             out.error_message = "base_revision must be 0 for new record";
             out.server_revision = 0;
+            normalize_sync_push_result(out);
             return Error::ok();
         }
     }
@@ -788,7 +1132,7 @@ Error PgSyncStore::push_op(const SyncPushRequest& req, SyncPushResult& out) {
             req.account_id.c_str(), req.vault_id.c_str(), req.record_id.c_str(),
             req.collection.c_str(), req.parent_id.c_str(), sort_s.c_str(),
             rev_s.c_str(), epoch_s.c_str(), act_s.c_str(), enc_s.c_str(),
-            json_s.c_str(), req.operation_id.c_str(), req.summary_json.c_str(),
+            json_s.c_str(), req.operation_id.c_str(), sealed_req.summary_json.c_str(),
             payload_ptr, ts_s.c_str(),
         };
         const int l[15] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, payload_len, 0};
@@ -816,7 +1160,7 @@ Error PgSyncStore::push_op(const SyncPushRequest& req, SyncPushResult& out) {
             req.vault_id.c_str(), cur_s.c_str(), req.account_id.c_str(), req.record_id.c_str(),
             req.collection.c_str(), req.parent_id.c_str(), sort_s.c_str(),
             rev_s.c_str(), epoch_s.c_str(), act_s.c_str(), enc_s.c_str(),
-            json_s.c_str(), req.operation_id.c_str(), req.summary_json.c_str(),
+            json_s.c_str(), req.operation_id.c_str(), sealed_req.summary_json.c_str(),
             payload_ptr, ts_s.c_str(),
         };
         const int l[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, payload_len, 0};
@@ -867,6 +1211,7 @@ Error PgSyncStore::push_op(const SyncPushRequest& req, SyncPushResult& out) {
         out.ok = false;
         out.error_code = "dropped_ack";
         out.error_message = "injected dropped ack after server commit";
+        normalize_sync_push_result(out);
         return Error::ok();
     }
 
@@ -875,6 +1220,7 @@ Error PgSyncStore::push_op(const SyncPushRequest& req, SyncPushResult& out) {
     out.server_revision = next_rev;
     out.change_cursor = next_cursor;
     out.deduplicated = false;
+    normalize_sync_push_result(out);
     return Error::ok();
 }
 
@@ -883,8 +1229,11 @@ Error PgSyncStore::pull_since(std::string_view account_id,
                               std::string_view device_id,
                               std::uint64_t after_cursor,
                               std::size_t limit,
+                              const SyncCall& call,
                               SyncPullResult& out) {
     out = {};
+    if (auto e = call.check())
+        return e;
     if (auto e = validate_identifier(account_id, "account_id", 128))
         return e;
     if (auto e = validate_identifier(vault_id, "vault_id", 128))
@@ -907,6 +1256,7 @@ Error PgSyncStore::pull_since(std::string_view account_id,
         out.ok = false;
         out.error_code = auth_err;
         out.error_message = (auth_err == "revoked") ? "device has been revoked" : "account or device not authorized";
+        normalize_sync_pull_result(out);
         return Error::ok();
     }
 
@@ -914,6 +1264,7 @@ Error PgSyncStore::pull_since(std::string_view account_id,
         out.ok = false;
         out.error_code = "cursor_expired";
         out.error_message = "cursor below server retention_floor; snapshot bootstrap required";
+        normalize_sync_pull_result(out);
         return Error::ok();
     }
 
@@ -967,6 +1318,8 @@ Error PgSyncStore::pull_since(std::string_view account_id,
         });
         out.next_cursor = cur;
     }
+    trim_pull_bytes(out, call.max_bytes, after_cursor);
+    normalize_sync_pull_result(out);
     return Error::ok();
 }
 
@@ -974,9 +1327,12 @@ Error PgSyncStore::pull_snapshot(std::string_view account_id,
                                  std::string_view vault_id,
                                  std::string_view device_id,
                                  std::size_t limit,
-                                 std::string_view after_record_id,
+                                 SnapshotCursor& cursor,
+                                 const SyncCall& call,
                                  SyncPullResult& out) {
     out = {};
+    if (auto e = call.check())
+        return e;
     if (auto e = validate_identifier(account_id, "account_id", 128))
         return e;
     if (auto e = validate_identifier(vault_id, "vault_id", 128))
@@ -999,13 +1355,14 @@ Error PgSyncStore::pull_snapshot(std::string_view account_id,
         out.ok = false;
         out.error_code = auth_err;
         out.error_message = (auth_err == "revoked") ? "device has been revoked" : "account or device not authorized";
+        normalize_sync_pull_result(out);
         return Error::ok();
     }
 
     const std::size_t page_lim = (limit == 0) ? 200 : limit;
     const std::string acct(account_id);
     const std::string vid(vault_id);
-    const std::string after_id(after_record_id);
+    const std::string after_id(cursor.after_record_id);
     const std::string fetch_s = std::to_string(page_lim + 1);
     const char* p[4] = {acct.c_str(), vid.c_str(), after_id.c_str(), fetch_s.c_str()};
 
@@ -1024,11 +1381,31 @@ Error PgSyncStore::pull_snapshot(std::string_view account_id,
     const bool has_more = static_cast<std::size_t>(n) > page_lim;
     const int emit = has_more ? static_cast<int>(page_lim) : n;
 
+    if (cursor.watermark != 0 && cursor.watermark > change_counter) {
+        out.ok = false;
+        out.error_code = "error";
+        out.error_message = "snapshot watermark is ahead of vault change_counter";
+        normalize_sync_pull_result(out);
+        return Error::ok();
+    }
+    const std::uint64_t frozen = (cursor.watermark == 0) ? change_counter : cursor.watermark;
+    const std::string expected_id = make_snapshot_id(vault_id, frozen);
+    if (!cursor.snapshot_id.empty() && cursor.snapshot_id != expected_id) {
+        out.ok = false;
+        out.error_code = "snapshot_mismatch";
+        out.error_message = "snapshot_id does not match the frozen watermark";
+        normalize_sync_pull_result(out);
+        return Error::ok();
+    }
+    cursor.watermark = frozen;
+    cursor.snapshot_id = expected_id;
+
     out.ok = true;
     out.error_code = "ok";
-    out.next_cursor = change_counter;
+    out.next_cursor = frozen;
     out.has_more = has_more;
     out.is_snapshot = true;
+    out.snapshot = cursor;
     out.changes.reserve(static_cast<std::size_t>(emit));
 
     for (int i = 0; i < emit; ++i) {
@@ -1041,7 +1418,7 @@ Error PgSyncStore::pull_snapshot(std::string_view account_id,
             .sort_key = cell_int64(res.get(), i, 3),
             .operation_id = cell_text(res.get(), i, 9),
             .server_revision = cell_uint64(res.get(), i, 4),
-            .cursor = change_counter,
+            .cursor = frozen,
             .key_epoch = static_cast<std::uint32_t>(cell_int64(res.get(), i, 5)),
             .action = static_cast<RecordAction>(cell_int64(res.get(), i, 6)),
             .encoding = static_cast<RecordEncoding>(cell_int64(res.get(), i, 7)),
@@ -1051,6 +1428,11 @@ Error PgSyncStore::pull_snapshot(std::string_view account_id,
             .updated_ms = cell_int64(res.get(), i, 12),
         });
     }
+    trim_pull_bytes(out, call.max_bytes, frozen);
+    if (!out.changes.empty())
+        cursor.after_record_id = out.changes.back().record_id;
+    out.snapshot = cursor;
+    normalize_sync_pull_result(out);
     return Error::ok();
 }
 

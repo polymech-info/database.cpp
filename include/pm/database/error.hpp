@@ -19,11 +19,15 @@ enum class ErrorCode : std::uint16_t {
     EncryptionRequired,
     DecryptionFailed,
     Busy,
+    Locked,
+    Cancelled,
+    DeadlineExceeded,
     Corrupt,
     MigrationFailed,
     BackendUnavailable,
     IoError,
     InjectedFault,
+    Superseded,
 };
 
 /**

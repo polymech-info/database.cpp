@@ -55,6 +55,8 @@ json health_to_json(const pm::database::HealthReport& h) {
         {"payload_layout", h.payload_layout},
         {"schema_version", h.schema_version},
         {"wal_enabled", h.wal_enabled},
+        {"journal_mode", h.journal_mode},
+        {"synchronous", h.synchronous},
         {"jsonb_supported", h.jsonb_supported},
         {"fts5_supported", h.fts5_supported},
         {"integrity_ok", h.integrity_ok},

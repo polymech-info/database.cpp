@@ -12,7 +12,9 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <future>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -147,6 +149,98 @@ int run_queue_selftest(const std::string& scratch_override) {
                              : std::filesystem::path(scratch_override);
     std::error_code ec;
     std::filesystem::create_directories(scratch, ec);
+
+    // 1b. Failed COMMIT must leave the connection recoverable
+    {
+        const auto db_path = scratch / "failed-commit.db";
+        Error err;
+        auto conn = sqlite::Connection::open({.path = db_path, .foreign_keys = true}, err);
+        check(!err && conn.valid(), "open failed-commit fixture");
+        check(!conn.exec("CREATE TABLE parent(id INTEGER PRIMARY KEY);") &&
+                  !conn.exec("CREATE TABLE child(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES parent(id) "
+                             "DEFERRABLE INITIALLY DEFERRED);"),
+              "create deferred FK tables");
+        {
+            auto tx = sqlite::Transaction::begin_immediate(conn, err);
+            check(!err && tx.active(), "begin deferred FK transaction");
+            check(!conn.exec("INSERT INTO child(id, pid) VALUES(1, 99);"),
+                  "deferred FK insert succeeds until commit");
+            auto commit_err = tx.commit();
+            check(static_cast<bool>(commit_err), "COMMIT fails on deferred FK violation", commit_err.message);
+            check(conn.in_transaction(), "failed COMMIT leaves the connection inside a transaction");
+            tx.rollback();
+            check(!conn.in_transaction(), "rollback restores autocommit after failed COMMIT");
+        }
+        auto tx2 = sqlite::Transaction::begin_immediate(conn, err);
+        check(!err && tx2.active() && !tx2.commit(), "BEGIN IMMEDIATE succeeds after recovered failed COMMIT");
+    }
+
+    // 1c. Concurrent openers serialize migrations and publish user_version
+    {
+        const auto db_path = scratch / "migrate-race.db";
+        Error e1;
+        Error e2;
+        std::unique_ptr<RecordStore> s1;
+        std::unique_ptr<RecordStore> s2;
+        std::thread t1([&]() {
+            OpenOptions opts{};
+            opts.path = db_path;
+            s1 = open_store(opts, e1);
+        });
+        std::thread t2([&]() {
+            OpenOptions opts{};
+            opts.path = db_path;
+            s2 = open_store(opts, e2);
+        });
+        t1.join();
+        t2.join();
+        check(!e1 && !e2 && s1 && s2, "concurrent writable opens both succeed",
+              e1.message + " / " + e2.message);
+        HealthReport h1{};
+        HealthReport h2{};
+        check(s1 && !s1->health(h1) && h1.schema_version == 5 && h1.wal_enabled,
+              "first concurrent opener reports schema v5 + WAL");
+        check(s2 && !s2->health(h2) && h2.schema_version == 5,
+              "second concurrent opener reports schema v5");
+
+        OpenOptions ro{};
+        ro.path = db_path;
+        ro.read_only = true;
+        Error er;
+        auto reader = open_store(ro, er);
+        HealthReport hr{};
+        check(!er && reader && !reader->health(hr) && hr.schema_version == 5,
+              "read-only opener reports schema_migrations version, not stale user_version 0");
+    }
+
+    // 1d. Snapshot bootstrap progress persists separately from the sync cursor
+    {
+        const auto db_path = scratch / "snapshot-progress.db";
+        Error err;
+        auto store = open_store({.path = db_path}, err);
+        check(!err && store != nullptr, "open snapshot-progress fixture");
+        SnapshotCursor saved{
+            .watermark = 42,
+            .after_record_id = "rec-9",
+            .snapshot_id = "v1:42",
+        };
+        check(store && !store->save_snapshot_progress("acct", "v1", saved),
+              "save snapshot bootstrap progress");
+        SnapshotCursor loaded{};
+        bool found = false;
+        check(store && !store->get_snapshot_progress("acct", "v1", loaded, found) && found &&
+                  loaded.watermark == 42 && loaded.after_record_id == "rec-9" && loaded.snapshot_id == "v1:42",
+              "reload snapshot bootstrap progress");
+        std::uint64_t cursor = 99;
+        check(store && !store->get_cursor("acct", "v1", cursor) && cursor == 0,
+              "snapshot progress does not advance the normal sync cursor");
+        check(store && !store->clear_snapshot_progress("acct", "v1"),
+              "clear snapshot bootstrap progress");
+        found = true;
+        check(store && !store->get_snapshot_progress("acct", "v1", loaded, found) && !found,
+              "cleared snapshot progress is absent");
+        check(store && !store->checkpoint_passive(), "PASSIVE checkpoint succeeds");
+    }
 
     // 2. Read-after-write consistency across 8 writers + 2 dedicated readers
     {
@@ -348,6 +442,102 @@ int run_queue_selftest(const std::string& scratch_override) {
         }
     }
 
+    // 4b. FIFO coalesce must not jump across a Committed write
+    {
+        OpenOptions db_opts{};
+        db_opts.path = scratch / "coalesce-fifo.db";
+        db_opts.strict_json = false;
+        WriteQueueOptions q_opts{};
+        q_opts.coalesce_window_ms = 0;
+
+        Error err;
+        auto q = WriteQueue::open(db_opts, q_opts, nullptr, err);
+        check(!err && q != nullptr, "open FIFO coalesce DB");
+        if (q) {
+            std::promise<void> entered;
+            std::promise<void> release;
+            std::thread blocker([&]() {
+                (void)q->exec_on_writer([&](RecordStore&) {
+                    entered.set_value();
+                    release.get_future().wait();
+                    return Error::ok();
+                });
+            });
+            entered.get_future().wait();
+
+            auto fa = q->put_record_async(
+                {.account_id = "acct", .vault_id = "v1", .collection = "progress",
+                 .record_id = "fifo-1", .operation_id = "fifo-a", .queue_sync = false},
+                to_bytes(R"({"step":1})"), WriteMode::Buffered, "fifo");
+            auto fb = q->put_record_async(
+                {.account_id = "acct", .vault_id = "v1", .collection = "turn",
+                 .record_id = "fifo-committed", .operation_id = "fifo-b", .queue_sync = false},
+                to_bytes(R"({"committed":true})"), WriteMode::Committed, "fifo");
+            auto fc = q->put_record_async(
+                {.account_id = "acct", .vault_id = "v1", .collection = "progress",
+                 .record_id = "fifo-1", .operation_id = "fifo-c", .queue_sync = false},
+                to_bytes(R"({"step":2})"), WriteMode::Buffered, "fifo");
+
+            const auto coal = q->stats().coalesced_ops;
+            release.set_value();
+            blocker.join();
+            auto ra = fa.get();
+            auto rb = fb.get();
+            auto rc = fc.get();
+            check(!ra.error && !ra.superseded && !rb.error && !rc.error && coal == 0,
+                  "Buffered coalesce does not jump across a Committed write");
+            Record got;
+            check(!q->get_record("acct", "v1", "fifo-1", true, got) &&
+                      std::string(got.payload.begin(), got.payload.end()) == R"({"step":2})",
+                  "FIFO Buffered writes keep later value after intervening Committed");
+            q->shutdown();
+        }
+    }
+
+    // 4c. Concurrent shutdown is idempotent
+    {
+        OpenOptions db_opts{};
+        db_opts.path = scratch / "shutdown-race.db";
+        WriteQueueOptions q_opts{};
+        Error err;
+        auto q = WriteQueue::open(db_opts, q_opts, nullptr, err);
+        check(!err && q != nullptr, "open shutdown-race DB");
+        if (q) {
+            (void)q->put_record_async(
+                       {.account_id = "acct", .vault_id = "v1", .collection = "turn",
+                        .record_id = "sd-1", .operation_id = "sd-1", .queue_sync = false},
+                       to_bytes(R"({"ok":true})"), WriteMode::Buffered)
+                .get();
+            std::thread t1([&]() { q->shutdown(); });
+            std::thread t2([&]() { q->shutdown(); });
+            t1.join();
+            t2.join();
+            check(true, "concurrent shutdown() joins cleanly");
+        }
+    }
+
+    // 4d. flush_checked reports a preceding logical failure
+    {
+        OpenOptions db_opts{};
+        db_opts.path = scratch / "flush-checked.db";
+        WriteQueueOptions q_opts{};
+        Error err;
+        auto q = WriteQueue::open(db_opts, q_opts, nullptr, err);
+        check(!err && q != nullptr, "open flush-checked DB");
+        if (q) {
+            (void)q->put_record_async(
+                       {.account_id = "acct", .vault_id = "v1", .collection = "turn",
+                        .record_id = "fc-1", .operation_id = "fc-1",
+                        .expected_base_revision = 9, .queue_sync = false},
+                       to_bytes(R"({"bad":true})"), WriteMode::Committed)
+                .get();
+            auto flushed = q->flush_checked();
+            check(flushed.code == ErrorCode::Conflict || flushed.code == ErrorCode::IoError,
+                  "flush_checked reports preceding WriteQueue failure", flushed.message);
+            q->shutdown();
+        }
+    }
+
     // 5. Oversized single record (> max_batch_bytes) executes solo without deadlock
     {
         OpenOptions db_opts{};
@@ -521,7 +711,7 @@ int run_queue_bench(const QueueBenchConfig& cfg) {
         opts.wal = true;
         opts.busy_timeout_ms = 5000;
         opts.page_size = 16384;
-        opts.cache_size_kib = -32768;
+        opts.cache_kib = 32768;
         opts.mmap_size_bytes = 64LL * 1024 * 1024;
         opts.journal_size_limit_bytes = 32LL * 1024 * 1024;
         opts.strict_json = false;

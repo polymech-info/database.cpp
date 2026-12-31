@@ -38,6 +38,22 @@ enum class RecordEncoding : std::uint8_t {
     Encrypted = 1,
 };
 
+enum class Durability : std::uint8_t {
+    Normal = 1,
+    Full = 2,
+};
+
+enum class CheckpointMode : std::uint8_t {
+    Passive = 1,
+    Truncate = 2,
+};
+
+#if defined(__ANDROID__)
+inline constexpr bool k_mobile_memory_profile = true;
+#else
+inline constexpr bool k_mobile_memory_profile = false;
+#endif
+
 enum class FaultPoint : std::uint8_t {
     None = 0,
     AfterOutboxInsert = 1,
@@ -46,10 +62,15 @@ enum class FaultPoint : std::uint8_t {
 };
 
 struct Limits {
-    std::size_t max_payload_bytes = 16U * 1024U * 1024U; // 16 MiB default cap
+    std::size_t max_payload_bytes = 16U * 1024U * 1024U; // 16 MiB default plaintext cap
     std::size_t max_summary_bytes = 64U * 1024U;         // 64 KiB extracted metadata cap
     std::size_t max_batch_size = 2048U;
     std::size_t max_id_bytes = 128U;
+
+    /// AEAD envelopes are larger than the plaintext they seal.
+    [[nodiscard]] std::size_t max_wire_bytes() const noexcept {
+        return max_payload_bytes + 4096U;
+    }
 };
 
 struct OpenOptions {
@@ -60,18 +81,25 @@ struct OpenOptions {
     JsonStorageMode json_mode = JsonStorageMode::Text;
     PayloadLayout payload_layout = PayloadLayout::SplitTable;
     bool wal = true;
+    Durability durability = Durability::Normal;
     std::uint32_t busy_timeout_ms = 5000;
-    /// 16 KiB default cuts overflow pages 4x for multi-MiB JSON payloads.
-    std::uint32_t page_size = 16384;
-    /// Negative values set SQLite cache_size in KiB (e.g. -32768 = 32 MiB).
-    std::int32_t cache_size_kib = -32768;
+    /// Desktop 16 KiB pages cut overflow pages 4x for multi-MiB JSON payloads.
+    /// Android starts at 8 KiB.
+    std::uint32_t page_size = k_mobile_memory_profile ? 8192 : 16384;
+    /// SQLite page cache in KiB. Always a positive KiB quantity; the engine
+    /// converts it to SQLite's negative `PRAGMA cache_size` form.
+    std::uint32_t cache_kib = k_mobile_memory_profile ? 8192 : 32768;
+    /// Read-only WAL reader cache in KiB. 0 means use `cache_kib`.
+    std::uint32_t reader_cache_kib = k_mobile_memory_profile ? 4096 : 16384;
     /// SQLite mmap_size in bytes (0 disables mmap).
-    std::int64_t mmap_size_bytes = 64LL * 1024 * 1024;
-    /// Limits retained -wal file size after checkpoint reset (default 32 MiB).
-    std::int64_t journal_size_limit_bytes = 32LL * 1024 * 1024;
+    std::int64_t mmap_size_bytes = k_mobile_memory_profile ? (16LL * 1024 * 1024) : (64LL * 1024 * 1024);
+    /// Limits retained -wal file size after checkpoint reset.
+    std::int64_t journal_size_limit_bytes = k_mobile_memory_profile ? (16LL * 1024 * 1024) : (32LL * 1024 * 1024);
     bool foreign_keys = true;
     /// Fail fast on invalid UTF-8 JSON when payload_is_json is true.
     bool strict_json = true;
+    /// Private-vault policy: every local write must seal. Default remains opt-in.
+    bool require_encryption = false;
     Limits limits{};
 };
 
@@ -159,6 +187,8 @@ struct LogicalTransaction {
 struct LogicalTransactionResult {
     Error error;
     std::vector<RecordMeta> metas;
+    /// True when a later Buffered write with the same coalesce key replaced this one.
+    bool superseded = false;
 };
 
 struct DeleteOptions {
@@ -181,11 +211,15 @@ struct OutboxEntry {
     std::string operation_id;
     std::string record_id;
     std::string collection;
+    std::string parent_id;
+    std::int64_t sort_key = 0;
     std::uint64_t base_revision = 0;
     std::uint64_t local_revision = 0;
     std::uint32_t key_epoch = 0;
     RecordAction action = RecordAction::Upsert;
     RecordEncoding encoding = RecordEncoding::Plaintext;
+    bool payload_is_json = false;
+    std::string summary_json;
     std::vector<std::uint8_t> wire_payload;
     std::uint32_t attempts = 0;
     std::int64_t created_ms = 0;
@@ -249,6 +283,8 @@ struct HealthReport {
     std::string payload_layout;
     std::uint32_t schema_version = 0;
     bool wal_enabled = false;
+    std::string journal_mode;
+    std::string synchronous;
     bool jsonb_supported = false;
     bool fts5_supported = false;
     bool integrity_ok = false;

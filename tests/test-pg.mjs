@@ -38,9 +38,9 @@ try {
     `pg server version reported (${init.json?.health?.server_version})`);
 
   // 3. Full C++ Desktop + Android <-> HTTP Sync Server <-> PostgreSQL emulation selftest
-  const st = run(['pg', 'selftest', '--pg-uri', pg.uri], { timeout: 60_000 });
+  const st = run(['pg', 'selftest', '--pg-uri', pg.uri], { timeout: 120_000 });
   c.assert(st.status === 0 && st.json?.ok === true, 'pg selftest exits 0 and ok');
-  c.assert(st.json?.failed === 0 && st.json?.passed >= 30,
+  c.assert(st.json?.failed === 0 && st.json?.passed >= 80,
     `pg selftest zero failures (${st.json?.passed} checks)`);
   if (st.json?.ok) {
     console.log(
@@ -151,6 +151,67 @@ try {
     '--collection', 'settings', '--include-payload']);
   c.assert(pq.status === 0 && pq.json?.count === 1 && pq.json?.records?.[0]?.server_revision === 2,
     'Direct pg query inspects synced rev 2 row in PostgreSQL');
+
+  if (serverProc) {
+    serverProc.kill();
+    await new Promise((r) => setTimeout(r, 150));
+    serverProc = null;
+  }
+
+  const adminToken = 'admin-cli-token';
+  const deviceToken = 'device-cli-token';
+  const authListen = await new Promise((resolveListen, rejectListen) => {
+    serverProc = spawn(exePath(), [
+      'pg', 'serve', '--pg-uri', pg.uri, '--bind', '127.0.0.1', '--port', '0',
+      '--require-auth', '--admin-token', adminToken,
+    ], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let buf = '';
+    const timer = setTimeout(() => rejectListen(new Error('auth pg serve startup timeout')), 10_000);
+    serverProc.stdout.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      const nl = buf.indexOf('\n');
+      if (nl !== -1) {
+        clearTimeout(timer);
+        try {
+          resolveListen(JSON.parse(buf.slice(0, nl)));
+        } catch (e) {
+          rejectListen(e);
+        }
+      }
+    });
+    serverProc.on('exit', (code) => {
+      clearTimeout(timer);
+      rejectListen(new Error(`auth pg serve exited early with code ${code}`));
+    });
+  });
+  c.assert(authListen.ok === true && authListen.require_auth === true,
+    'auth pg serve reports require_auth');
+
+  const authUrl = authListen.url;
+  const denied = run(['pg', 'create-vault', '--server', authUrl,
+    '--account', 'acct-auth', '--vault', 'vault-auth', '--device', 'desktop-win']);
+  c.assert(denied.status !== 0, 'create-vault without admin bearer is rejected');
+
+  const allowed = run(['pg', 'create-vault', '--server', authUrl, '--bearer', adminToken,
+    '--account', 'acct-auth', '--vault', 'vault-auth', '--device', 'desktop-win']);
+  c.assert(allowed.status === 0 && allowed.json?.ok === true, 'create-vault with admin bearer succeeds');
+
+  const issued = run(['pg', 'issue-token', '--server', authUrl, '--bearer', adminToken,
+    '--account', 'acct-auth', '--vault', 'vault-auth', '--device', 'desktop-win',
+    '--token', deviceToken]);
+  c.assert(issued.status === 0 && issued.json?.ok === true, 'issue-token with admin bearer succeeds');
+
+  const authDb = join(dir, 'auth-desktop.db');
+  run(['--db', authDb, 'put', '--account', 'acct-auth', '--vault', 'vault-auth',
+    '--collection', 'llm_turn', '--id', 'turn-auth-1', '--op-id', 'op-auth-cli-1',
+    '--data', '{"role":"user","text":"auth boundary"}']);
+  const noTok = run(['--db', authDb, 'pg', 'sync', '--server', authUrl,
+    '--account', 'acct-auth', '--vault', 'vault-auth', '--device', 'desktop-win']);
+  c.assert(noTok.status !== 0, 'pg sync without device bearer is rejected');
+  const withTok = run(['--db', authDb, 'pg', 'sync', '--server', authUrl, '--bearer', deviceToken,
+    '--account', 'acct-auth', '--vault', 'vault-auth', '--device', 'desktop-win']);
+  c.assert(withTok.status === 0 && withTok.json?.ok === true && withTok.json?.report?.pushed === 1,
+    'pg sync with device bearer pushes the turn');
 } finally {
   if (serverProc) {
     serverProc.kill();

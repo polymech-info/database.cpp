@@ -1,7 +1,8 @@
 #pragma once
 
 #include "pm/database/error.hpp"
-#include "pm/database/sync_protocol.hpp"
+#include "pm/database/store.hpp"
+#include "pm/database/sync/transport.hpp"
 #include "pm/database/types.hpp"
 
 #include <cstddef>
@@ -65,6 +66,11 @@ public:
                        std::string_view vault_id,
                        std::string_view initial_device_id);
 
+    /// When true, `push_op` rejects plaintext encodings for this vault.
+    Error set_vault_require_encryption(std::string_view owner_account,
+                                       std::string_view vault_id,
+                                       bool require_encryption);
+
     Error approve_device(std::string_view owner_account,
                          std::string_view vault_id,
                          std::string_view device_id);
@@ -78,6 +84,31 @@ public:
                                   std::string_view vault_id,
                                   std::uint64_t new_floor);
 
+    /// Register a device bearer token (stored only as PG sha256(token::bytea)).
+    /// `expires_ms == 0` means no expiration.
+    Error issue_device_token(std::string_view owner_account,
+                             std::string_view vault_id,
+                             std::string_view device_id,
+                             std::string_view raw_token,
+                             std::int64_t expires_ms = 0);
+
+    /// Verify a bearer token against pm_sync_device_tokens + pm_sync_devices.approved.
+    /// Sets `auth_err_code_out` to "" on success, else "unauthorized" | "token_expired" | "revoked".
+    Error verify_device_token(std::string_view raw_token,
+                              SyncAuthPrincipal& principal_out,
+                              std::string& auth_err_code_out);
+
+    Error put_recovery_package(std::string_view owner_account,
+                               std::string_view vault_id,
+                               std::span<const std::uint8_t> pkg);
+
+    Error get_recovery_package(std::string_view owner_account,
+                               std::string_view vault_id,
+                               std::vector<std::uint8_t>& out);
+
+    /// Dump raw wire bytes of all synced records and changes for a vault (for zero-knowledge leak tests).
+    Error dump_vault_wire_bytes(std::string_view vault_id, std::vector<std::uint8_t>& out);
+
     Error query_records(std::string_view account_id,
                         std::string_view vault_id,
                         std::string_view collection,
@@ -88,20 +119,26 @@ public:
     /// Fault-injection hook for tests: next push commits in PG but returns "dropped_ack".
     void drop_next_ack() noexcept;
 
-    Error push_op(const SyncPushRequest& req, SyncPushResult& out) override;
+    using SyncTransport::push_op;
+    using SyncTransport::pull_since;
+    using SyncTransport::pull_snapshot;
+
+    Error push_op(const SyncPushRequest& req, const SyncCall& call, SyncPushResult& out) override;
 
     Error pull_since(std::string_view account_id,
                      std::string_view vault_id,
                      std::string_view device_id,
                      std::uint64_t after_cursor,
                      std::size_t limit,
+                     const SyncCall& call,
                      SyncPullResult& out) override;
 
     Error pull_snapshot(std::string_view account_id,
                         std::string_view vault_id,
                         std::string_view device_id,
                         std::size_t limit,
-                        std::string_view after_record_id,
+                        SnapshotCursor& cursor,
+                        const SyncCall& call,
                         SyncPullResult& out) override;
 
 private:

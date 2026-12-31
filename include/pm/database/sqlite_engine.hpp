@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pm/database/error.hpp"
+#include "pm/database/types.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -21,13 +22,22 @@ struct Migration {
     std::string_view sql;
 };
 
+enum class Durability : std::uint8_t {
+    /// WAL + NORMAL: durable across process crash; recent commits can vanish on power loss.
+    Normal = 1,
+    /// WAL + FULL: syncs the WAL on every commit.
+    Full = 2,
+};
+
 struct ConnectionOptions {
     std::filesystem::path path;
     bool read_only = false;
     bool wal = true;
+    Durability durability = Durability::Normal;
     std::uint32_t busy_timeout_ms = 5000;
     std::uint32_t page_size = 16384;
-    std::int32_t cache_size_kib = -32768;
+    /// Page cache in KiB. Converted internally to SQLite's negative cache_size.
+    std::uint32_t cache_kib = 32768;
     std::int64_t mmap_size_bytes = 64LL * 1024 * 1024;
     /// Limits retained -wal size after checkpoint reset (default 32 MiB).
     std::int64_t journal_size_limit_bytes = 32LL * 1024 * 1024;
@@ -52,10 +62,12 @@ public:
     bool valid() const noexcept { return db_ != nullptr; }
     sqlite3* raw() const noexcept { return db_; }
 
-    Error exec(std::string_view sql) const;
-    Error pragma_int64(std::string_view pragma_sql, std::int64_t& out) const;
-    Error pragma_text(std::string_view pragma_sql, std::string& out) const;
-    Error checkpoint_wal() const;
+    [[nodiscard]] Error exec(std::string_view sql) const;
+    [[nodiscard]] Error pragma_int64(std::string_view pragma_sql, std::int64_t& out) const;
+    [[nodiscard]] Error pragma_text(std::string_view pragma_sql, std::string& out) const;
+    [[nodiscard]] Error checkpoint_wal(CheckpointMode mode = CheckpointMode::Truncate) const;
+    [[nodiscard]] bool probe_jsonb() const;
+    [[nodiscard]] bool in_transaction() const noexcept;
 
     static std::string lib_version();
     static int lib_version_number();
@@ -89,16 +101,16 @@ public:
     bool valid() const noexcept { return stmt_ != nullptr; }
     sqlite3_stmt* raw() const noexcept { return stmt_; }
 
-    Error reset() const;
-    Error bind_null(int index) const;
-    Error bind_int(int index, int value) const;
-    Error bind_int64(int index, std::int64_t value) const;
+    [[nodiscard]] Error reset() const;
+    [[nodiscard]] Error bind_null(int index) const;
+    [[nodiscard]] Error bind_int(int index, int value) const;
+    [[nodiscard]] Error bind_int64(int index, std::int64_t value) const;
     /// Copies the buffer into SQLite (`SQLITE_TRANSIENT`). Safe for temporaries.
-    Error bind_text(int index, std::string_view value) const;
-    Error bind_blob(int index, std::span<const std::uint8_t> value) const;
+    [[nodiscard]] Error bind_text(int index, std::string_view value) const;
+    [[nodiscard]] Error bind_blob(int index, std::span<const std::uint8_t> value) const;
     /// Zero-copy binding (`SQLITE_STATIC`). Caller guarantees `value` stays alive until `reset()`.
-    Error bind_text_static(int index, std::string_view value) const;
-    Error bind_blob_static(int index, std::span<const std::uint8_t> value) const;
+    [[nodiscard]] Error bind_text_static(int index, std::string_view value) const;
+    [[nodiscard]] Error bind_blob_static(int index, std::span<const std::uint8_t> value) const;
 
     /// Returns true if a row is available (SQLITE_ROW), false on SQLITE_DONE.
     bool step(Error& err) const;
@@ -156,8 +168,8 @@ public:
 
     bool valid() const noexcept { return blob_ != nullptr; }
     std::size_t size() const noexcept;
-    Error read(std::size_t offset, std::span<std::uint8_t> dst) const;
-    Error reopen(std::int64_t rowid) const;
+    [[nodiscard]] Error read(std::size_t offset, std::span<std::uint8_t> dst) const;
+    [[nodiscard]] Error reopen(std::int64_t rowid) const;
 
 private:
     BlobHandle(sqlite3* db, sqlite3_blob* blob) noexcept : db_(db), blob_(blob) {}
@@ -179,19 +191,22 @@ public:
 
     static Transaction begin_immediate(const Connection& conn, Error& err);
 
-    Error commit();
+    [[nodiscard]] Error commit();
     void rollback() noexcept;
     bool active() const noexcept { return active_; }
 
 private:
-    explicit Transaction(const Connection* conn) noexcept : conn_(conn), active_(true) {}
-    const Connection* conn_ = nullptr;
+    explicit Transaction(sqlite3* db) noexcept : db_(db), active_(true) {}
+    sqlite3* db_ = nullptr;
     bool active_ = false;
 };
 
-/// Apply forward-only migrations inside per-version IMMEDIATE transactions.
-Error run_migrations(const Connection& conn,
-                     std::span<const Migration> migrations,
-                     std::uint32_t& current_version_out);
+/// Read the authoritative schema version from `schema_migrations`, falling back to `user_version`.
+[[nodiscard]] Error read_schema_version(const Connection& conn, std::uint32_t& version_out);
+
+/// Apply forward-only migrations under one IMMEDIATE transaction.
+[[nodiscard]] Error run_migrations(const Connection& conn,
+                                   std::span<const Migration> migrations,
+                                   std::uint32_t& current_version_out);
 
 } // namespace pm::database::sqlite
