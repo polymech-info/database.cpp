@@ -26,8 +26,33 @@ if(NOT TARGET nlohmann_json::nlohmann_json)
 endif()
 
 if(PM_DATABASE_BACKEND_SQLITE)
+  enable_language(C)
   if(PM_DATABASE_SQLITE_DIR AND EXISTS "${PM_DATABASE_SQLITE_DIR}/sqlite3.c")
     set(_PM_SQLITE_SRC_DIR "${PM_DATABASE_SQLITE_DIR}")
+  elseif(ANDROID)
+    # Android SDK CMake 3.22 rejects FetchContent URL downloads
+    # ("At least one entry of URL is a path"). Download the zip ourselves.
+    set(_PM_SQLITE_SRC_DIR "${CMAKE_CURRENT_BINARY_DIR}/sqlite-amalgamation-3510300")
+    if(NOT EXISTS "${_PM_SQLITE_SRC_DIR}/sqlite3.c")
+      set(_pm_sqlite_zip "${CMAKE_CURRENT_BINARY_DIR}/sqlite-amalgamation-3510300.zip")
+      if(NOT EXISTS "${_pm_sqlite_zip}")
+        file(DOWNLOAD
+          "https://www.sqlite.org/2026/sqlite-amalgamation-3510300.zip"
+          "${_pm_sqlite_zip}"
+          SHOW_PROGRESS
+          STATUS _pm_sqlite_dl)
+        list(GET _pm_sqlite_dl 0 _pm_sqlite_code)
+        if(NOT _pm_sqlite_code EQUAL 0)
+          message(FATAL_ERROR "SQLite amalgamation download failed: ${_pm_sqlite_dl}")
+        endif()
+      endif()
+      file(ARCHIVE_EXTRACT
+        INPUT "${_pm_sqlite_zip}"
+        DESTINATION "${CMAKE_CURRENT_BINARY_DIR}")
+    endif()
+    if(NOT EXISTS "${_PM_SQLITE_SRC_DIR}/sqlite3.c")
+      message(FATAL_ERROR "SQLite amalgamation is missing sqlite3.c in ${_PM_SQLITE_SRC_DIR}")
+    endif()
   else()
     FetchContent_Declare(
       pm_sqlite_amalgamation

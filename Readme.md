@@ -65,7 +65,7 @@ npm run build:cpp:database
 npm run test:pm-database
 ```
 
-By default CMake fetches the pinned SQLite amalgamation (3.51.3). To build offline against a local amalgamation directory containing `sqlite3.c` and `sqlite3.h`, pass `-DPM_DATABASE_SQLITE_DIR=<path>`.
+By default CMake fetches the pinned SQLite amalgamation (3.51.3). To build offline against a local amalgamation directory containing `sqlite3.c` and `sqlite3.h`, pass `-DPM_DATABASE_SQLITE_DIR=<path>`. Android SDK CMake 3.22 cannot use that FetchContent URL download, so the Android subdirectory downloads and extracts the same zip with `file(DOWNLOAD)`.
 
 Set `PM_DATABASE_CLI` to point `npm test` at another binary.
 
